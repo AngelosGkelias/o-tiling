@@ -106,10 +106,15 @@ export class Forest extends Ecs.World {
                 continue;
             }
 
-            // Skip windows not on target workspace; -1 arranges all. Secondary monitors (ignore-workspace) always pass through.
             if (workspace >= 0 && window.workspace_id() !== workspace) {
-                if (!ext.should_ignore_workspace(window.meta.get_monitor()))
+                // A cross-monitor move can enter a shared tree before Mutter moves the window.
+                const target_fork = this.forks.get(r.parent);
+                if (
+                    !ext.should_ignore_workspace(window.meta.get_monitor()) &&
+                    !(target_fork && ext.should_ignore_workspace(target_fork.monitor))
+                ) {
                     continue;
+                }
             }
 
             let on_complete = () => {

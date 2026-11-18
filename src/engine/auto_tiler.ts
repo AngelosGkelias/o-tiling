@@ -170,7 +170,7 @@ export class AutoTiler {
     }
 
     /** Tile a window onto a workspace */
-    attach_to_workspace(ext: Ext, win: ShellWindow, id: [number, number]) {
+    attach_to_workspace(ext: Ext, win: ShellWindow, id: [number, number], cursor?: Rectangle) {
         if (ext.should_ignore_workspace(id[0])) {
             id = [id[0], 0];
         }
@@ -188,11 +188,17 @@ export class AutoTiler {
                 return !!fork && fork.monitor === id[0] && fork.workspace === id[1];
             };
 
-            const ws_windows = Array.from(ext.windows.values()).filter(
+            if (cursor) {
+                for (const window of ext.windows_at_pointer(cursor, id[0], id[1])) {
+                    if (window !== win && !window.meta.minimized && on_target_tree(window)) {
+                        onto = window;
+                        break;
+                    }
+                }
+                onto ??= this.forest.largest_window_on(ext, toplevel);
+            } else if (Array.from(ext.windows.values()).some(
                 w => w.known_workspace === id[1] && this.attached.contains(w.entity) && on_target_tree(w)
-            );
-
-            if (ws_windows.length > 0) {
+            )) {
                 let focus = ext.focus_window();
 
                 if (focus && focus.entity === win.entity) {
@@ -217,10 +223,8 @@ export class AutoTiler {
                 }
             }
 
-            if (onto) {
-                if (this.attach_to_window(ext, onto, win, { auto: 0 })) {
-                    return;
-                }
+            if (onto && this.attach_to_window(ext, onto, win, cursor ? { src: cursor } : { auto: 0 })) {
+                return;
             }
         }
 
@@ -228,10 +232,11 @@ export class AutoTiler {
     }
 
     /** Automatically tiles a window into the tree, trying the focused window first, then the monitor. */
-    auto_tile(ext: Ext, win: ShellWindow, _ignore_focus?: boolean) {
+    auto_tile(ext: Ext, win: ShellWindow, _ignore_focus?: boolean, pointer?: [Rectangle, number]) {
         this.detach_window(ext, win.entity);
         log.debug(`attach to workspace: finding largest window`);
-        this.attach_to_workspace(ext, win, ext.workspace_id(win));
+        const [monitor, workspace] = ext.workspace_id(win);
+        this.attach_to_workspace(ext, win, [pointer?.[1] ?? monitor, workspace], pointer?.[0]);
     }
 
     /** Destroy all widgets owned by this object. Call before dropping. */

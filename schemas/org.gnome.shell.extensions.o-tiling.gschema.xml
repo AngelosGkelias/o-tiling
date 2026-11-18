@@ -223,7 +223,7 @@
 
         <key type="s" name="new-window-placement">
             <default>'focused'</default>
-            <summary>Where to place a new window: 'focused' splits the active window, 'largest' splits the largest window</summary>
+            <summary>Where to place a new window: 'focused' splits the active window, 'largest' splits the largest window, 'pointer' follows the mouse pointer</summary>
         </key>
 
         <key type="u" name="max-window-width">

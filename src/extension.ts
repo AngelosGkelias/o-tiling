@@ -2113,7 +2113,8 @@ export class Ext extends Ecs.System<ExtEvent> {
                     const fork = this.auto_tiler.get_parent_fork(entity);
                     if (!fork) return true;
 
-                    const windowless = this.auto_tiler.largest_on_workspace(this, monitor, workspace) === null;
+                    const tree_ws = this.should_ignore_workspace(monitor) ? 0 : workspace;
+                    const windowless = this.auto_tiler.largest_on_workspace(this, monitor, tree_ws) === null;
 
                     if (attach_to === null) {
                         if (fork.left.inner.kind === 2 && fork.right?.inner.kind === 2) {
@@ -3788,6 +3789,9 @@ export class Ext extends Ecs.System<ExtEvent> {
                 // Hide the active hint until the first tile pass — prevents it flashing at the centered pre-tile rect.
                 win.suppress_border_until_initial_tile();
 
+                const pointer = !this.init && this.settings.new_window_placement() === 'pointer'
+                    ? this.cursor_status()
+                    : undefined;
                 const id = actor.connect('first-frame', () => {
                     // Recover prev_focused from workspace_active if empty before tiling.
                     if (this.auto_tiler && !this.previously_focused(win)) {
@@ -3806,7 +3810,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                             }
                         }
                     }
-                    this.auto_tiler?.auto_tile(this, win, this.init);
+                    this.auto_tiler?.auto_tile(this, win, this.init, pointer);
                     // Suppress the border until Mutter commits the post-tile frame rect — prevents it drawing at the old/wrong position.
                     win.mark_border_settling();
                     grab_focus();
@@ -3821,7 +3825,8 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /// Returns the tilable window(s) that the mouse pointer is currently hovering above.
     *windows_at_pointer(cursor: Rectangle, monitor: number, workspace: number): IterableIterator<Window.ShellWindow> {
-        for (const entity of this.monitors.find((m) => m[0] == monitor && m[1] == workspace)) {
+        const ignore_workspace = this.should_ignore_workspace(monitor);
+        for (const entity of this.monitors.find(([mon, ws]) => mon === monitor && (ignore_workspace || ws === workspace))) {
             const window = this.windows.with(entity, (window) => {
                 return window.is_tilable(this) && window.rect().contains(cursor) ? window : null;
             });

@@ -54,10 +54,10 @@ export default class OTilingPreferences extends ExtensionPreferences {
         const placementRow = new Adw.ComboRow({
             title: _('New Window Placement'),
             subtitle: _('Where to place a new window when auto-tiling'),
-            model: Gtk.StringList.new([_('Active Window (default)'), _('Largest Window')]),
+            model: Gtk.StringList.new([_('Active Window (default)'), _('Largest Window'), _('Mouse Pointer')]),
         });
         tilingGroup.add(placementRow);
-        const placementValues = ['focused', 'largest'];
+        const placementValues = ['focused', 'largest', 'pointer'];
         placementRow.set_selected(Math.max(0, placementValues.indexOf(settings.get_string('new-window-placement'))));
         placementRow.connect('notify::selected', () => {
             settings.set_string('new-window-placement', placementValues[placementRow.selected] ?? 'focused');
