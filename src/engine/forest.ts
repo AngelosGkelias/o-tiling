@@ -92,6 +92,16 @@ export class Forest extends Ecs.World {
 
     /** Measures and arranges windows in the tree from the given fork to the specified area. */
     tile(ext: Ext, fork: Fork.Fork, area: Rectangle, ignore_reset: boolean = true) {
+        if (typeof Meta.Window.prototype.get_min_size === 'function') {
+            // A child's new minimum may require space from an ancestor's other branch.
+            for (let parent = this.parents.get(fork.entity); parent; parent = this.parents.get(fork.entity)) {
+                const ancestor = this.forks.get(parent);
+                if (!ancestor) break;
+                fork = ancestor;
+                area = fork.area;
+            }
+        }
+
         this.measure(ext, fork, area);
         this.arrange(ext, fork.workspace, ignore_reset);
     }

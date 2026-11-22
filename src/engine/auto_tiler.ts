@@ -782,7 +782,7 @@ export class AutoTiler {
             }
         }
 
-        this.forest.arrange(ext, fork.workspace, true);
+        this.tile(ext, fork, fork.area);
 
         return Ok(void 0);
     }

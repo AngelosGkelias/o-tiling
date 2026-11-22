@@ -31,6 +31,7 @@ export class Fork {
     length_left: number;
     prev_length_left: number;
     prev_ratio: number = 0.5;
+    private constrained_length_left: number | null = null;
     monitor: number;
     minimum_ratio: number = 0.1;
     orientation: Lib.Orientation = Lib.Orientation.HORIZONTAL;
@@ -67,24 +68,26 @@ export class Fork {
 
     /** The calculated left area of this fork */
     area_of_left(ext: Ext): Rect.Rectangle {
+        const length = this.constrained_length_left ?? this.length_left;
         return new Rect.Rectangle(
             this.is_horizontal()
-                ? [this.area.x, this.area.y, this.length_left - ext.gap_inner_half, this.area.height]
-                : [this.area.x, this.area.y, this.area.width, this.length_left - ext.gap_inner_half],
+                ? [this.area.x, this.area.y, length - ext.gap_inner_half, this.area.height]
+                : [this.area.x, this.area.y, this.area.width, length - ext.gap_inner_half],
         );
     }
 
     /** The calculated right area of this fork */
     area_of_right(ext: Ext): Rect.Rectangle {
+        const length = this.constrained_length_left ?? this.length_left;
         let area: [number, number, number, number];
 
         if (this.is_horizontal()) {
-            const x = this.area.x + this.length_left + ext.gap_inner_half;
-            const width = this.area.width - this.length_left - ext.gap_inner_half;
+            const x = this.area.x + length + ext.gap_inner_half;
+            const width = this.area.width - length - ext.gap_inner_half;
             area = [x, this.area.y, width, this.area.height];
         } else {
-            const y = this.area.y + this.length_left + ext.gap_inner_half;
-            const height = this.area.height - this.length_left - ext.gap_inner_half;
+            const y = this.area.y + length + ext.gap_inner_half;
+            const height = this.area.height - length - ext.gap_inner_half;
             area = [this.area.x, y, this.area.width, height];
         }
 
@@ -201,6 +204,7 @@ export class Fork {
         const clamped = Math.round(Math.max(min_split, Math.min(fork_len - min_split, left_length)));
         this.prev_length_left = clamped;
         this.length_left = clamped;
+        this.constrained_length_left = null;
         return this;
     }
 
@@ -212,8 +216,15 @@ export class Fork {
     }
 
     /** Calculates the future arrangement of windows in this fork */
-    measure(tiler: Forest, ext: Ext, area: Rectangle, record: (win: Entity, parent: Entity, area: Rectangle) => void) {
+    measure(
+        tiler: Forest,
+        ext: Ext,
+        area: Rectangle,
+        record: (win: Entity, parent: Entity, area: Rectangle) => void,
+        minimum_sizes = new Map<Node, node.MinimumSize>(),
+    ) {
         let ratio = null;
+        this.constrained_length_left = null;
 
         const manually_moved = ext.grab_op !== null || ext.tiler.resizing_window;
 
@@ -256,16 +267,30 @@ export class Fork {
                 if (length == 0) length = grid_size;
             }
 
+            if (typeof Meta.Window.prototype.get_min_size === 'function') {
+                const dimension = this.is_horizontal() ? 'width' : 'height';
+                const left_minimum = this.left.minimum_size(tiler, ext, minimum_sizes)[dimension];
+                const right_minimum = this.right.minimum_size(tiler, ext, minimum_sizes)[dimension];
+                const minimum_divider = left_minimum + ext.gap_inner_half;
+                const maximum_divider = this.area.array[l] - right_minimum - ext.gap_inner_half;
+                if (minimum_divider <= maximum_divider) {
+                    const adjusted = Math.max(minimum_divider, Math.min(maximum_divider, length));
+                    if (adjusted !== length) {
+                        this.constrained_length_left = adjusted;
+                        length = adjusted;
+                    }
+                }
+            }
             region.array[l] = length - ext.gap_inner_half;
 
-            this.left.measure(tiler, ext, this.entity, region, record);
+            this.left.measure(tiler, ext, this.entity, region, record, minimum_sizes);
 
             region.array[p] = region.array[p] + length + ext.gap_inner_half;
             region.array[l] = this.area.array[l] - length - ext.gap_inner_half;
 
-            this.right.measure(tiler, ext, this.entity, region, record);
+            this.right.measure(tiler, ext, this.entity, region, record, minimum_sizes);
         } else {
-            this.left.measure(tiler, ext, this.entity, this.area, record);
+            this.left.measure(tiler, ext, this.entity, this.area, record, minimum_sizes);
         }
     }
 

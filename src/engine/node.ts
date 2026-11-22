@@ -7,6 +7,12 @@ import type { Rectangle } from '../utils/rectangle.js';
 import type { Stack } from './stack.js';
 import { TAB_HEIGHT } from './stack.js';
 import { ShellWindow } from '../window/window.js';
+import Mtk from 'gi://Mtk';
+
+export interface MinimumSize {
+    width: number;
+    height: number;
+}
 
 /** A node is either a fork a window */
 export enum NodeKind {
@@ -205,6 +211,46 @@ export class Node {
         return this.inner.kind === 2 && Ecs.entity_eq(this.inner.entity, entity);
     }
 
+    minimum_size(tiler: Forest, ext: Ext, cached: Map<Node, MinimumSize>): MinimumSize {
+        const existing = cached.get(this);
+        if (existing) return existing;
+
+        const minimum = { width: 1, height: 1 };
+        if (this.inner.kind === NodeKind.FORK) {
+            const fork = tiler.forks.get(this.inner.entity);
+            if (fork) {
+                const left = fork.left.minimum_size(tiler, ext, cached);
+                const right = fork.right?.minimum_size(tiler, ext, cached);
+                minimum.width = left.width;
+                minimum.height = left.height;
+                if (right) {
+                    const gap = 2 * ext.gap_inner_half;
+                    if (fork.is_horizontal()) {
+                        minimum.width += right.width + gap;
+                        minimum.height = Math.max(left.height, right.height);
+                    } else {
+                        minimum.width = Math.max(left.width, right.width);
+                        minimum.height += right.height + gap;
+                    }
+                }
+            }
+        } else {
+            const entities = this.inner.kind === NodeKind.STACK ? this.inner.entities : [this.inner.entity];
+            for (const entity of entities) {
+                const meta = ext.windows.get(entity)?.meta;
+                if (!meta) continue;
+                const [known, width, height] = meta.get_min_size();
+                if (!known) continue;
+                const frame = meta.client_rect_to_frame_rect(new Mtk.Rectangle({ x: 0, y: 0, width, height }));
+                minimum.width = Math.max(minimum.width, frame.width);
+                minimum.height = Math.max(minimum.height, frame.height);
+            }
+            if (this.inner.kind === NodeKind.STACK) minimum.height += TAB_HEIGHT * ext.dpi;
+        }
+        cached.set(this, minimum);
+        return minimum;
+    }
+
     /** Calculates the future arrangement of windows in this node */
     measure(
         tiler: Forest,
@@ -212,13 +258,14 @@ export class Node {
         parent: Entity,
         area: Rectangle,
         record: (win: Entity, parent: Entity, area: Rectangle) => void,
+        minimum_sizes: Map<Node, MinimumSize>,
     ) {
         switch (this.inner.kind) {
             // Fork
             case 1:
                 const fork = tiler.forks.get(this.inner.entity);
                 if (fork && typeof record === 'function') {
-                    fork.measure(tiler, ext, area, record);
+                    fork.measure(tiler, ext, area, record, minimum_sizes);
                 }
 
                 break;
