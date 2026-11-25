@@ -1992,12 +1992,17 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     private workspace_move_window_to(win: Window.ShellWindow, neighbor: Meta.Workspace) {
         const monitor = win.meta.get_monitor();
-        if (this.auto_tiler && win.is_tilable(this) && !win.meta.minimized &&
+        const tiler = this.auto_tiler;
+        if (tiler && win.is_tilable(this) && !win.meta.minimized &&
             this.is_workspace_tiled(neighbor.index())) {
             win.ignore_detach = true;
-            this.workspace_place_on_nearest_window(this.auto_tiler, win, neighbor, monitor);
+            this.workspace_place_on_nearest_window(tiler, win, neighbor, monitor);
             win.activate_after_move = true;
         } else {
+            if (tiler?.attached.contains(win.entity)) {
+                win.ignore_detach = true;
+                tiler.detach_window(this, win.entity);
+            }
             this.workspace_window_move(win, monitor, monitor);
         }
 
@@ -2550,20 +2555,27 @@ export class Ext extends Ecs.System<ExtEvent> {
     on_workspace_changed(win: Window.ShellWindow) {
         const id = this.workspace_id(win);
         const previous = this.monitors.get(win.entity);
-        if (previous?.[0] === id[0] && previous[1] === id[1]) return;
-
-        this.monitors.insert(win.entity, id);
-        win.known_workspace = id[1];
-        delete win.was_attached_to;
-
-        if (!this.auto_tiler || this.contains_tag(win.entity, Tags.Floating)) return;
-        if (this.auto_tiler.attached.contains(win.entity)) {
-            win.ignore_detach = true;
-            this.auto_tiler.detach_window(this, win.entity);
+        const moved = previous?.[0] !== id[0] || previous[1] !== id[1];
+        const tree_workspace = this.should_ignore_workspace(id[0]) ? 0 : id[1];
+        if (moved) {
+            this.monitors.insert(win.entity, id);
+            win.known_workspace = tree_workspace;
+            delete win.was_attached_to;
         }
-        if (!win.meta.minimized && !win.meta.is_fullscreen() && !win.is_maximized() &&
-            win.is_tilable(this) && this.is_workspace_tiled(id[1])) {
-            this.auto_tiler.attach_to_workspace(this, win, id);
+
+        const tiler = this.auto_tiler;
+        if (!tiler) return;
+        const fork = tiler.get_parent_fork(win.entity);
+        const tileable = win.is_tilable(this) && this.is_workspace_tiled(id[1]);
+        if (fork) {
+            if (tileable && fork.monitor === id[0] && fork.workspace === tree_workspace) return;
+            win.ignore_detach = true;
+            tiler.detach_window(this, win.entity);
+        } else if (!moved) {
+            return;
+        }
+        if (tileable && !win.meta.minimized && !win.meta.is_fullscreen() && !win.is_maximized()) {
+            tiler.attach_to_workspace(this, win, id);
         }
     }
 
