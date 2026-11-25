@@ -731,7 +731,8 @@ export class Ext extends Ecs.System<ExtEvent> {
                             !win.is_maximized() &&
                             !win.meta.is_fullscreen()
                         ) {
-                            this.auto_tiler.reflow(this, win.entity);
+                            if (this.auto_tiler.attached.contains(win.entity)) this.auto_tiler.reflow(this, win.entity);
+                            else this.reconcile_window_tiling(win);
                         }
                         break;
 
@@ -1351,7 +1352,10 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.disabled_workspaces.delete(id);
             if (this.auto_tiler) {
                 for (const window of this.windows.values()) {
-                    if (window.workspace_id() === id) this.reconcile_window_tiling(window);
+                    if (window.workspace_id() === id) {
+                        this.geometry_rejected.delete(window);
+                        this.reconcile_window_tiling(window);
+                    }
                 }
             }
         } else {
@@ -2446,18 +2450,19 @@ export class Ext extends Ecs.System<ExtEvent> {
             });
 
             // Some XWayland clients become mapped without delivering first-frame.
-            const schedule_fallback = () => {
-                if (this.waiting_for_first_frame.get(win) !== null) return;
-                const timeout = GLib.timeout_add(GLib.PRIORITY_LOW, 400, () => {
-                    this.waiting_for_first_frame.set(win, null);
-                    const frame = window.get_frame_rect();
-                    if (actor.mapped && frame.width > 0 && frame.height > 0) this.register_fn(finish);
-                    return GLib.SOURCE_REMOVE;
-                });
-                this.waiting_for_first_frame.set(win, timeout);
-            };
-            if (actor.mapped) schedule_fallback();
-            else this.connect_window_once(win, actor, 'notify::mapped', schedule_fallback);
+            // A bounded wait keeps later window property changes able to retry.
+            const deadline = GLib.get_monotonic_time() + 3_000_000;
+            const timeout = GLib.timeout_add(GLib.PRIORITY_LOW, 400, () => {
+                const frame = window.get_frame_rect();
+                if ((!window.mapped || frame.width <= 0 || frame.height <= 0) &&
+                    GLib.get_monotonic_time() < deadline) {
+                    return GLib.SOURCE_CONTINUE;
+                }
+                this.waiting_for_first_frame.set(win, null);
+                this.register_fn(finish);
+                return GLib.SOURCE_REMOVE;
+            });
+            this.waiting_for_first_frame.set(win, timeout);
             return;
         }
 
@@ -2507,6 +2512,8 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
         if (!tileable || this.geometry_rejected.has(win) || win.meta.minimized ||
             win.meta.is_fullscreen() || (!new_window && win.is_maximized())) return;
+        const frame = win.meta.get_frame_rect();
+        if (frame.width <= 0 || frame.height <= 0) return;
 
         // Recover the previous tile when workspace focus was cleared during window creation.
         if (new_window && !this.previously_focused(win)) {

@@ -159,6 +159,20 @@ test('a split uses the other axis when only that direction fits both minimums', 
     assert.ok(tiles[0].y + tiles[0].height + 16 <= tiles[1].y);
 });
 
+test('a client with no meaningful size hint keeps the usual minimum tile size', () => {
+    const large = fake_window([0, 0], [0, 0, 0, 0], { min: { width: 1000, height: 300 } });
+    const flexible = fake_window([1, 0], [0, 0, 0, 0]);
+    const { ext, forest } = setup({ windows: [large, flexible] });
+    const area = new Rectangle([0, 0, 1001, 800]);
+    const [, fork] = forest.create_fork(Node.window(large.entity), Node.window(flexible.entity), area.clone(), 0, 0);
+    const tiles = [];
+
+    fork.measure(forest, ext, area, (_entity, _parent, rect) => tiles.push(rect));
+
+    assert.equal(fork.is_horizontal(), false);
+    assert.ok(tiles[1].width >= node.MIN_TILE_SIZE && tiles[1].height >= node.MIN_TILE_SIZE);
+});
+
 test('a nested split borrows space from the ancestor when minimum sizes require it', () => {
     const a = fake_window([0, 0], [0, 0, 0, 0], { min: { width: 600, height: 10 } });
     const b = fake_window([1, 0], [0, 0, 0, 0], { min: { width: 100, height: 10 } });

@@ -89,6 +89,7 @@ export class WindowAnimationManager {
     // signal) can complete them via the public shellwm.completed_* calls
     // instead of relying on wm's private _mapping/_destroying bookkeeping.
     private _animating: Map<any, EffectKind> = new Map();
+    private readonly _moving = new Set<Clutter.Actor>();
     private _killEffectsId = 0;
     private _dimmers: Map<any, WindowDimmer> = new Map();
     private _dimmedWindows: Set<any> = new Set();
@@ -119,6 +120,7 @@ export class WindowAnimationManager {
         // We only touch actors we're tracking, finishing them via the public
         // completed_* calls rather than depending on wm's private cleanup.
         this._killEffectsId = shellwm.connect('kill-window-effects', (_shellwm: any, actor: any) => {
+            manager._finishMove(actor);
             manager._finishEffect(shellwm, actor);
         });
 
@@ -267,6 +269,8 @@ export class WindowAnimationManager {
     disable(): void {
         const wm = Main.wm as any;
 
+        for (const actor of this._moving) this._finishMove(actor);
+
         // Complete effects we still own so Mutter is not left waiting, and so
         // the actors keep their final transform after the extension is gone.
         const shellwm = wm._shellwm;
@@ -411,11 +415,19 @@ export class WindowAnimationManager {
         return this._style;
     }
 
-    applyMove(actor: Clutter.Actor, x: number, y: number, width: number, height: number, commit: () => void, skipAnim: boolean = false): void {
+    private _finishMove(actor: Clutter.Actor): void {
+        if (!this._moving.delete(actor)) return;
         actor.remove_transition('translation-x');
         actor.remove_transition('translation-y');
+        actor.translation_x = 0;
+        actor.translation_y = 0;
+    }
 
-        if (skipAnim || actor.width !== width || actor.height !== height) {
+    applyMove(actor: Clutter.Actor, x: number, y: number, width: number, height: number, commit: () => void, skipAnim: boolean = false): void {
+        this._finishMove(actor);
+
+        if (skipAnim || this._animating.has(actor) || this._reduceMotion() || !St.Settings.get().enable_animations ||
+            actor.width !== width || actor.height !== height) {
             commit();
             return;
         }
@@ -430,13 +442,18 @@ export class WindowAnimationManager {
                 : { mode: Clutter.AnimationMode.EASE_OUT_CUBIC, duration: this._duration };
 
         commit();
-        actor.translation_x = actor.x - x;
-        actor.translation_y = actor.y - y;
+        const dx = actor.x - x;
+        const dy = actor.y - y;
+        if (dx === 0 && dy === 0) return;
+        actor.translation_x = dx;
+        actor.translation_y = dy;
+        this._moving.add(actor);
         (actor as any).ease({
             translation_x: 0,
             translation_y: 0,
             duration,
             mode,
+            onStopped: () => this._moving.delete(actor),
         });
     }
 

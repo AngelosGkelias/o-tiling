@@ -45,6 +45,8 @@ export interface NodeStack {
     rect: Rectangle | null;
 }
 
+export const MIN_TILE_SIZE = 32;
+
 function stack_detach(node: NodeStack, stack: Stack, idx: number) {
     node.entities.splice(idx, 1);
     stack.remove_by_pos(idx);
@@ -215,7 +217,7 @@ export class Node {
         const existing = cached.get(this);
         if (existing) return existing;
 
-        const minimum = { width: 1, height: 1 };
+        const minimum = { width: MIN_TILE_SIZE, height: MIN_TILE_SIZE };
         if (this.inner.kind === NodeKind.FORK) {
             const fork = tiler.forks.get(this.inner.entity);
             if (fork) {

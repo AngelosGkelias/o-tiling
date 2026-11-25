@@ -200,7 +200,7 @@ export class Fork {
     /** Sets the ratio of this fork Ensures that the ratio is never smaller or larger than the constraints. */
     set_ratio(left_length: number): Fork {
         const fork_len = this.is_horizontal() ? this.area.width : this.area.height;
-        const min_split = Math.min(Math.floor(fork_len / 2), Math.max(32, Math.round(fork_len * 0.10)));
+        const min_split = Math.min(Math.floor(fork_len / 2), Math.max(node.MIN_TILE_SIZE, Math.round(fork_len * 0.10)));
         const clamped = Math.round(Math.max(min_split, Math.min(fork_len - min_split, left_length)));
         this.prev_length_left = clamped;
         this.length_left = clamped;

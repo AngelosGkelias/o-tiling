@@ -12,6 +12,7 @@ import * as focus from './focus.js';
 import { Tint } from './tint.js';
 
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import Clutter from 'gi://Clutter';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -454,22 +455,36 @@ export class ShellWindow {
         this.hide_border();
 
         const target = rect.clone();
+        const meta = this.meta;
         const max_width = ext.settings.max_window_width();
         if (max_width > 0 && target.width > max_width) {
             target.x += (target.width - max_width) / 2;
             target.width = max_width;
         }
 
-        const meta = this.meta;
+        if (tiled && typeof meta.get_max_size === 'function') {
+            const [limited, width, height] = meta.get_max_size();
+            if (limited) {
+                const client = meta.frame_rect_to_client_rect(new Mtk.Rectangle({
+                    x: 0, y: 0, width: target.width, height: target.height,
+                }));
+                if (client.width > width || client.height > height) {
+                    const frame = meta.client_rect_to_frame_rect(new Mtk.Rectangle({
+                        x: 0, y: 0, width: Math.min(client.width, width), height: Math.min(client.height, height),
+                    }));
+                    target.x += Math.round((target.width - frame.width) / 2);
+                    target.y += Math.round((target.height - frame.height) / 2);
+                    target.width = frame.width;
+                    target.height = frame.height;
+                }
+            }
+        }
         const actor = meta.get_compositor_private() as any;
 
         if (actor) {
             if (this.is_maximized()) {
                 lib.unmaximize(this.meta);
             }
-            (actor as any).remove_transition('translation-x');
-            (actor as any).remove_transition('translation-y');
-
             ext.movements.insert(this.entity, { rect: target, tile: tiled ? rect.clone() : undefined });
 
             ext.register({ tag: 2, window: this, kind: { tag: 1 } });

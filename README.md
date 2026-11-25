@@ -249,7 +249,7 @@ Click the O-Tiling icon in the top panel to access quick settings:
 
 ### Some Windows Are Too Big for the Tile Grid
 
-Some apps, including virtual-machine viewers and games, require a minimum window size. When a split cannot fit both windows, O-Tiling tries the other direction. If an app still cannot fit its tile, it floats and the other tiles reclaim the space.
+Some apps, including virtual-machine viewers and games, require a minimum window size. When Mutter reports those limits and the current split cannot fit both windows, O-Tiling tries the other direction. If an app still cannot fit its tile, it floats and the other tiles reclaim the space.
 
 How to fix it:
 
