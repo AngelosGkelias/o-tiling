@@ -2,7 +2,7 @@
 # Isolated headless GNOME Shell harness for the X11 window fixtures.
 #
 # Safety:
-#   - private XDG_DATA_HOME / XDG_CONFIG_HOME / XDG_CACHE_HOME / XDG_RUNTIME_DIR
+#   - private XDG data, config, cache, state, and runtime directories
 #   - GSettings keyfile backend (never dconf, never the live session)
 #   - private D-Bus session and a private headless Xwayland display
 #   - aborts if Xwayland or its auth file is outside the private runtime
@@ -29,13 +29,14 @@ export XDG_RUNTIME_DIR=$ROOT/runtime
 export XDG_DATA_HOME=$ROOT/data
 export XDG_CONFIG_HOME=$ROOT/config
 export XDG_CACHE_HOME=$ROOT/cache
+export XDG_STATE_HOME=$ROOT/state
 export GSETTINGS_BACKEND=keyfile
 export NO_AT_BRIDGE=1
 export XDG_CURRENT_DESKTOP=GNOME
 export XDG_SESSION_TYPE=wayland
 unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
 
-mkdir -p "$ROOT"/{data,config,cache,runtime,bin}
+mkdir -p "$ROOT"/{data,config,cache,state,runtime,bin}
 chmod 700 "$ROOT/runtime"
 
 gcc -O2 -Wall -Wextra -o "$ROOT/bin/ot-fixture-window" "$HERE/ot-fixture-window.c" -lX11
@@ -79,7 +80,7 @@ set -euo pipefail
 ROOT=$1; shift
 MODES=("$@")
 
-export XDG_RUNTIME_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+export XDG_RUNTIME_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
 export GSETTINGS_BACKEND NO_AT_BRIDGE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 unset DISPLAY WAYLAND_DISPLAY
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"

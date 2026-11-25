@@ -2439,9 +2439,10 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             this.waiting_for_first_frame.set(win, null);
             const finish = () => {
-                if (!this.finish_first_frame_wait(win) || !win.actor_exists()) return;
+                const was_waiting = this.finish_first_frame_wait(win);
+                if (!win.actor_exists()) return;
                 this.reconcile_window_tiling(win, pointer, true);
-                if (suppress_hint && !this.auto_tiler?.attached.contains(win.entity)) win.mark_border_settling();
+                if (was_waiting && suppress_hint && !this.auto_tiler?.attached.contains(win.entity)) win.mark_border_settling();
             };
 
             // Connect from window-created, while Mutter has yet to draw the frame.
