@@ -154,44 +154,71 @@ export class Forest extends Ecs.World {
     attach_fork(ext: Ext, fork: Fork.Fork, window: Entity, is_left: boolean) {
         const node = Node.Node.window(window);
 
+        if (fork.is_toplevel && fork.smart_gapped) {
+            fork.smart_gapped = false;
+
+            const rect = ext.monitor_work_area(fork.monitor);
+            rect.x += ext.gap_outer;
+            rect.y += ext.gap_top;
+            rect.width -= ext.gap_outer * 2;
+            rect.height -= ext.gap_outer + ext.gap_top;
+
+            fork.set_area(rect);
+            fork.set_ratio(fork.length() / 2);
+        }
+
+        /** Moves the current branches under a new sub-fork which replaces the given branch. */
+        const wrap_branches = (on_left: boolean) => {
+            const area = on_left ? fork.area_of_left(ext) : fork.area_of_right(ext);
+            const [fork_entity, new_fork] = this.create_fork(
+                fork.left,
+                fork.right as Node.Node,
+                area,
+                fork.workspace,
+                fork.monitor,
+            );
+
+            if (on_left) {
+                fork.left = Node.Node.fork(fork_entity);
+            } else {
+                fork.right = Node.Node.fork(fork_entity);
+            }
+
+            this.parents.insert(fork_entity, fork.entity);
+            this.reassign_sibling(new_fork.left, fork_entity);
+            if (new_fork.right) this.reassign_sibling(new_fork.right, fork_entity);
+        };
+
         if (is_left) {
             if (fork.right) {
-                const new_fork = this.create_fork(
-                    fork.left,
-                    fork.right,
-                    fork.area_of_right(ext),
-                    fork.workspace,
-                    fork.monitor,
-                )[0];
-                fork.right = Node.Node.fork(new_fork);
-                this.parents.insert(new_fork, fork.entity);
-                this.on_attach(new_fork, window);
+                wrap_branches(false);
             } else {
-                this.on_attach(fork.entity, window);
                 fork.right = fork.left;
             }
 
             fork.left = node;
         } else {
             if (fork.right) {
-                const new_fork = this.create_fork(
-                    fork.left,
-                    fork.right,
-                    fork.area_of_left(ext),
-                    fork.workspace,
-                    fork.monitor,
-                )[0];
-                fork.left = Node.Node.fork(new_fork);
-                this.parents.insert(new_fork, fork.entity);
-                this.on_attach(new_fork, window);
-            } else {
-                this.on_attach(fork.entity, window);
+                wrap_branches(true);
             }
 
             fork.right = node;
         }
 
         this.on_attach(fork.entity, window);
+
+        for (const child of this.iter(fork.entity)) {
+            const entities =
+                child.inner.kind === Node.NodeKind.STACK
+                    ? child.inner.entities
+                    : child.inner.kind === Node.NodeKind.WINDOW
+                      ? [child.inner.entity]
+                      : [];
+
+            for (const entity of entities) {
+                ext.windows.with(entity, (w) => (w.smart_gapped = false));
+            }
+        }
     }
 
     attach_stack(
@@ -456,6 +483,7 @@ export class Forest extends Ecs.World {
                     }
                 } else {
                     this.delete_entity(fork.entity);
+                    reflow_fork = null;
                 }
             });
         } else if (fork.right) {
@@ -483,7 +511,11 @@ export class Forest extends Ecs.World {
 
                 this.remove_from_stack(ext, fork.right.inner as Node.NodeStack, window, () => {
                     fork.right = null;
-                    this.reassign_to_parent(fork, fork.left);
+
+                    if (parent) {
+                        const pfork = this.reassign_child_to_parent(fork_entity, parent, fork.left);
+                        if (pfork) reflow_fork = [parent, pfork];
+                    }
                 });
             }
         }
@@ -623,7 +655,7 @@ export class Forest extends Ecs.World {
                     window_compare(node.inner.entity, true);
                     break;
                 case 3:
-                    window_compare(node.inner.entities[0], true);
+                    for (const entity of node.inner.entities) window_compare(entity, true);
             }
         }
 
@@ -635,7 +667,7 @@ export class Forest extends Ecs.World {
                         window_compare(node.inner.entity, false);
                         break;
                     case 3:
-                        window_compare(node.inner.entities[0], false);
+                        for (const entity of node.inner.entities) window_compare(entity, false);
                 }
             }
 
@@ -994,5 +1026,5 @@ function move_window(ext: Ext, window: ShellWindow, rect: Rectangle, on_complete
     window.move(ext, rect, () => {
         on_complete();
         ext.size_signals_unblock(window);
-    });
+    }, true);
 }

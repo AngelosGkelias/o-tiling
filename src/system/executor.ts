@@ -126,6 +126,8 @@ export class ChannelExecutor<X> {
     #channel: Array<X> = [];
 
     #signal: null | number = null;
+    #apply: ((value: X) => boolean) | null = null;
+    #delay = 0;
 
     clear() {
         this.#channel.splice(0);
@@ -137,23 +139,34 @@ export class ChannelExecutor<X> {
 
     send(v: X) {
         this.#channel.push(v);
+        const apply = this.#apply;
+        if (!apply || this.#signal !== null) return;
+
+        const source = GLib.timeout_source_new(this.#delay);
+        source.set_callback(() => {
+            const event = this.#channel.shift();
+            if (event !== undefined) {
+                try {
+                    if (apply(event)) return GLib.SOURCE_CONTINUE;
+                } catch (e) {
+                    log.error(`o-tiling: unhandled exception while processing input: ${e}`);
+                    return GLib.SOURCE_CONTINUE;
+                }
+            }
+
+            if (this.#signal === id) this.#signal = null;
+            return GLib.SOURCE_REMOVE;
+        });
+        // Dispatch the first input without delay, then throttle key repeats.
+        source.set_ready_time(0);
+        const id = source.attach(null);
+        this.#signal = id;
     }
 
     start(delay: number, apply: (v: X) => boolean) {
         this.stop();
-
-        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-            const e = this.#channel.shift();
-
-            const res = typeof e === 'undefined' ? true : apply(e);
-            if (res === GLib.SOURCE_REMOVE) {
-                if (this.#signal === id) {
-                    this.#signal = null;
-                }
-            }
-            return res;
-        });
-        this.#signal = id;
+        this.#delay = delay;
+        this.#apply = apply;
     }
 
     stop() {
@@ -161,6 +174,7 @@ export class ChannelExecutor<X> {
             GLib.source_remove(this.#signal);
             this.#signal = null;
         }
-        this.#channel.splice(0);
+        this.clear();
+        this.#apply = null;
     }
 }

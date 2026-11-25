@@ -249,14 +249,12 @@ Click the O-Tiling icon in the top panel to access quick settings:
 
 ### Some Windows Are Too Big for the Tile Grid
 
-Some apps (GNOME System Monitor, Steam, and some games, for example) have a built-in minimum window size. If O-Tiling tries to put them in a space smaller than their minimum, they will overlap other windows instead of shrinking.
+Some apps, including virtual-machine viewers and games, require a minimum window size. When a split cannot fit both windows, O-Tiling tries the other direction. If an app still cannot fit its tile, it floats and the other tiles reclaim the space.
 
 How to fix it:
 
 - Add to Floating Exceptions: open the panel menu, go to Floating Window Exceptions, and add the app name (e.g. `gnome-system-monitor`). The tiling engine will leave it alone.
-- Use Adjustment Mode: press `Super + Enter` and manually drag the window borders to give the app more room.
-
-> O-Tiling does not force windows to shrink below their minimum size. Doing so causes crashes and infinite resize loops with GNOME's window manager (Mutter). This is a known design boundary shared with the original Pop Shell.
+- Retry tiling after making more room: focus the floating window and press `Super + F`.
 
 ## Session Mode / Lock-Screen Lifecycle
 

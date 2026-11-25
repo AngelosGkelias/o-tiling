@@ -6,30 +6,43 @@ import type Meta from 'gi://Meta';
 
 let _failed: boolean = false;
 let _checked: boolean = false;   // whether we've checked service existence
-let _pending: boolean = false;
+let _pending: number | null = null;
 let _foreground: number = 0;
+let _cancellable: Gio.Cancellable | null = null;
 
 export function setForeground(win: Meta.Window) {
+    const pid = win.get_pid();
+    if (pid) setForegroundProcess(pid);
+}
+
+function setForegroundProcess(pid: number) {
     if (_failed) return;
-    if (_pending) return;
+    if (_pending !== null) {
+        _pending = pid;
+        return;
+    }
+
+    const cancellable = _cancellable ??= new Gio.Cancellable();
 
     if (!_checked) {
         _checked = true;
-        _pending = true;
+        _pending = pid;
         Gio.DBus.system.call(
             'org.freedesktop.DBus', '/org/freedesktop/DBus',
             'org.freedesktop.DBus', 'NameHasOwner',
             new GLib.Variant('(s)', ['com.system76.Scheduler']) as any,
-            null, Gio.DBusCallFlags.NONE, 500, null,
+            null, Gio.DBusCallFlags.NONE, 500, cancellable,
             (_conn: any, result: any) => {
-                _pending = false;
+                if (cancellable.is_cancelled()) return;
+                const pending = _pending;
+                _pending = null;
                 try {
                     const reply = Gio.DBus.system.call_finish(result);
                     const [owned] = reply.deep_unpack() as [boolean];
                     if (!owned) {
                         _failed = true;
-                    } else {
-                        setForeground(win);
+                    } else if (pending !== null) {
+                        setForegroundProcess(pending);
                     }
                 } catch (e) {
                     log.debug(`Scheduler DBus NameHasOwner check failed: ${e}`);
@@ -40,8 +53,7 @@ export function setForeground(win: Meta.Window) {
         return;
     }
 
-    const pid = win.get_pid();
-    if (!pid || _foreground === pid) return;
+    if (_foreground === pid) return;
     _foreground = pid;
 
     try {
@@ -54,8 +66,9 @@ export function setForeground(win: Meta.Window) {
             null, // expected reply type
             Gio.DBusCallFlags.NONE,
             -1, // default timeout
-            null, // cancellable
+            cancellable,
             (_connection: any, result: any) => {
+                if (cancellable.is_cancelled()) return;
                 try {
                     Gio.DBus.system.call_finish(result);
                 } catch (error) {
@@ -70,10 +83,12 @@ export function setForeground(win: Meta.Window) {
 
 /** Call from extension disable() to release state. */
 export function destroy() {
+    _cancellable?.cancel();
+    _cancellable = null;
     _foreground = 0;
     _failed = false;
     _checked = false;
-    _pending = false;
+    _pending = null;
 }
 
 

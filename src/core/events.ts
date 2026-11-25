@@ -1,11 +1,10 @@
 import * as Window from '../window/window.js';
-import Meta from 'gi://Meta';
 
 import type { Ext } from '../extension.js';
 import type { Rectangle } from '../utils/rectangle.js';
 
 /** Type representing all possible events handled by the extension's system. */
-export type ExtEvent = GenericCallback | ManagedWindow | CreateWindow | GlobalEventTag;
+export type ExtEvent = GenericCallback | ManagedWindow | GlobalEventTag;
 
 /** Eevnt with generic callback */
 export interface GenericCallback {
@@ -19,12 +18,6 @@ export interface ManagedWindow {
     tag: 2;
     window: Window.ShellWindow;
     kind: Movement | Basic;
-}
-
-/** Event that registers a new window */
-export interface CreateWindow {
-    tag: 3;
-    window: Meta.Window;
 }
 
 export interface GlobalEventTag {
@@ -42,6 +35,11 @@ export enum GlobalEvent {
 
 export interface Movement {
     tag: 1;
+}
+
+export interface PendingMovement {
+    rect: Rectangle;
+    tile?: Rectangle;
 }
 
 export interface Basic {
@@ -63,7 +61,7 @@ export function global(event: GlobalEvent): GlobalEventTag {
 }
 
 export function window_move(ext: Ext, window: Window.ShellWindow, rect: Rectangle): ManagedWindow {
-    ext.movements.insert(window.entity, rect);
+    ext.movements.insert(window.entity, { rect });
     return { tag: 2, window, kind: { tag: 1 } };
 }
 

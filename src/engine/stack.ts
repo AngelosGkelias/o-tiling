@@ -211,7 +211,9 @@ export class Stack {
     auto_activate(): null | Entity {
         if (this.tabs.length === 0) return null;
 
-        if (this.tabs.length <= this.active_id) {
+        if (this.active_id < 0) {
+            this.active_id = 0;
+        } else if (this.tabs.length <= this.active_id) {
             this.active_id = this.tabs.length - 1;
         }
 
@@ -486,7 +488,10 @@ export class Stack {
 
             this.active_disconnect();
 
-            for (const c of this.tabs.splice(0)) {
+            const tabs = this.tabs.splice(0);
+            this.buttons.truncate(0);
+
+            for (const c of tabs) {
                 this.tab_disconnect(c);
                 const window = this.ext.windows.get(c.entity);
                 if (window) this.add(window);
@@ -556,6 +561,7 @@ export class Stack {
             actor = window.meta.get_compositor_private() as any;
         if (c && actor) {
             this.tab_disconnect(c);
+            c.entity = window.entity;
 
             if (Ecs.entity_eq(window.entity, this.active)) {
                 this.active_connect(window.meta, window.entity);
@@ -672,18 +678,23 @@ export class Stack {
         if (monitor_area) {
             const overflow_right = rect.x + rect.width > monitor_area.x + monitor_area.width;
             const overflow_left = rect.x < monitor_area.x;
+            const intersects =
+                rect.x < monitor_area.x + monitor_area.width && rect.x + rect.width > monitor_area.x;
 
-            if (overflow_right || overflow_left) {
+            if (intersects && (overflow_right || overflow_left)) {
                 log.warn(
                     `o-tiling: stack rect (x=${rect.x}, width=${rect.width}) exceeds monitor ${this.monitor} ` +
                         `work area (x=${monitor_area.x}, width=${monitor_area.width}) — clamping. ` +
                         `See GH#43.`,
                 );
 
+                const x = Math.max(rect.x, monitor_area.x);
+                const right = Math.min(rect.x + rect.width, monitor_area.x + monitor_area.width);
+
                 rect = {
-                    x: Math.max(rect.x, monitor_area.x),
+                    x,
                     y: rect.y,
-                    width: Math.min(rect.width, monitor_area.width),
+                    width: Math.max(0, right - x),
                     height: rect.height,
                 };
             }

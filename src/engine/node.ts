@@ -76,8 +76,7 @@ export function stack_move_left(ext: Ext, forest: Forest, node: NodeStack, entit
                 return false;
             } else {
                 // Swap tabs in the stack
-                stack_swap(node, idx - 1, idx);
-                stack.active_id -= 1;
+                stack_swap(node, stack, idx, idx - 1);
                 ext.auto_tiler?.update_stack(ext, node);
                 return true;
             }
@@ -103,8 +102,7 @@ export function stack_move_right(ext: Ext, forest: Forest, node: NodeStack, enti
                 stack_detach(node, stack, idx);
                 moved = false;
             } else {
-                stack_swap(node, idx + 1, idx);
-                stack.active_id += 1;
+                stack_swap(node, stack, idx, idx + 1);
                 ext.auto_tiler?.update_stack(ext, node);
                 moved = true;
             }
@@ -135,10 +133,12 @@ export function stack_remove(forest: Forest, node: NodeStack, entity: Entity): n
     return idx;
 }
 
-function stack_swap(node: NodeStack, from: number, to: number) {
+function stack_swap(node: NodeStack, stack: Stack, from: number, to: number) {
     const tmp = node.entities[from];
     node.entities[from] = node.entities[to];
     node.entities[to] = tmp;
+    if (stack.active_id === from) stack.active_id = to;
+    else if (stack.active_id === to) stack.active_id = from;
 }
 
 export type NodeADT = NodeFork | NodeWindow | NodeStack;

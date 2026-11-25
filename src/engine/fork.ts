@@ -200,7 +200,7 @@ export class Fork {
     /** Sets the ratio of this fork Ensures that the ratio is never smaller or larger than the constraints. */
     set_ratio(left_length: number): Fork {
         const fork_len = this.is_horizontal() ? this.area.width : this.area.height;
-        const min_split = Math.max(32, Math.round(fork_len * 0.10));
+        const min_split = Math.min(Math.floor(fork_len / 2), Math.max(32, Math.round(fork_len * 0.10)));
         const clamped = Math.round(Math.max(min_split, Math.min(fork_len - min_split, left_length)));
         this.prev_length_left = clamped;
         this.length_left = clamped;
@@ -227,6 +227,7 @@ export class Fork {
         this.constrained_length_left = null;
 
         const manually_moved = ext.grab_op !== null || ext.tiler.resizing_window;
+        const manually_rotated = this.orientation_changed;
 
         if (!this.is_toplevel) {
             if (this.orientation_changed) {
@@ -250,6 +251,24 @@ export class Fork {
         }
 
         if (this.right) {
+            const minimums = typeof Meta.Window.prototype.get_min_size === 'function'
+                ? [this.left.minimum_size(tiler, ext, minimum_sizes), this.right.minimum_size(tiler, ext, minimum_sizes)]
+                : null;
+            if (minimums && !manually_moved && !manually_rotated) {
+                const [left, right] = minimums;
+                const gap = ext.gap_inner_half * 2;
+                const horizontal_fits = left.width + right.width + gap <= this.area.width &&
+                    Math.max(left.height, right.height) <= this.area.height;
+                const vertical_fits = left.height + right.height + gap <= this.area.height &&
+                    Math.max(left.width, right.width) <= this.area.width;
+
+                if (this.is_horizontal() ? !horizontal_fits && vertical_fits : !vertical_fits && horizontal_fits) {
+                    this.orientation = this.is_horizontal() ? Lib.Orientation.VERTICAL : Lib.Orientation.HORIZONTAL;
+                    this.set_ratio(this.length() / 2);
+                    minimum_sizes.clear();
+                }
+            }
+
             const [l, p, startpos] = this.is_horizontal() ? [WIDTH, XPOS, this.area.x] : [HEIGHT, YPOS, this.area.y];
 
             const region = this.area.clone();
@@ -267,10 +286,11 @@ export class Fork {
                 if (length == 0) length = grid_size;
             }
 
-            if (typeof Meta.Window.prototype.get_min_size === 'function') {
+            if (minimums) {
                 const dimension = this.is_horizontal() ? 'width' : 'height';
-                const left_minimum = this.left.minimum_size(tiler, ext, minimum_sizes)[dimension];
-                const right_minimum = this.right.minimum_size(tiler, ext, minimum_sizes)[dimension];
+                const [left, right] = minimums;
+                const left_minimum = left[dimension];
+                const right_minimum = right[dimension];
                 const minimum_divider = left_minimum + ext.gap_inner_half;
                 const maximum_divider = this.area.array[l] - right_minimum - ext.gap_inner_half;
                 if (minimum_divider <= maximum_divider) {
@@ -303,6 +323,8 @@ export class Fork {
             this.on_primary_display = primary;
 
             const blocked = [];
+            const smart_gapped = ext.settings.smart_gaps() && this.right === null;
+            this.smart_gapped = smart_gapped;
 
             forest.toplevel.set(forest.string_reps.get(this.entity) as string, [this.entity, [monitor, workspace]]);
 
@@ -321,23 +343,26 @@ export class Fork {
                             ext.size_signals_block(window);
                             window.reassignment = false;
                             window.known_workspace = workspace;
+                            window.smart_gapped = smart_gapped;
                             window.meta.change_workspace_by_index(workspace, true);
                             ext.monitors.insert(window.entity, [monitor, workspace]);
                             blocked.push(window);
                         }
                         break;
                     case 3:
-                        for (const entity of child.inner.entities) {
-                            const stack = ext.auto_tiler.forest.stacks.get(child.inner.idx);
-                            if (stack) {
-                                stack.workspace = workspace;
-                            }
+                        const stack = ext.auto_tiler.forest.stacks.get(child.inner.idx);
+                        if (stack) {
+                            stack.workspace = workspace;
+                            stack.monitor = monitor;
+                        }
 
+                        for (const entity of child.inner.entities) {
                             const window = ext.windows.get(entity);
 
                             if (window) {
                                 ext.size_signals_block(window);
                                 window.known_workspace = workspace;
+                                window.smart_gapped = smart_gapped;
                                 window.meta.change_workspace_by_index(workspace, true);
                                 ext.monitors.insert(window.entity, [monitor, workspace]);
                                 blocked.push(window);
@@ -346,12 +371,17 @@ export class Fork {
                 }
             }
 
-            area.x += ext.gap_outer;
-            area.y += ext.gap_top;
-            area.width -= ext.gap_outer * 2;
-            area.height -= ext.gap_outer + ext.gap_top;
+            area = area.clone();
 
-            this.set_area(area.clone());
+            if (!smart_gapped) {
+                area.x += ext.gap_outer;
+                area.y += ext.gap_top;
+                area.width -= ext.gap_outer * 2;
+                area.height -= ext.gap_outer + ext.gap_top;
+            }
+
+            this.set_area(area);
+            this.length_left = Math.round(this.prev_ratio * this.length());
             this.measure(forest, ext, area, forest.on_record());
             forest.arrange(ext, workspace, true);
 

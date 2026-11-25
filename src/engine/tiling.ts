@@ -128,7 +128,7 @@ export class Tiler {
             if (max_x === null || monitor.x + monitor.width > max_x) {
                 max_x = monitor.x + monitor.width;
             }
-            if (max_y === null || monitor.y + monitor.height < max_y) {
+            if (max_y === null || monitor.y + monitor.height > max_y) {
                 max_y = monitor.y + monitor.height;
             }
         }
@@ -198,7 +198,7 @@ export class Tiler {
         w: number,
         h: number,
         direction: Direction,
-        focus: () => window.ShellWindow | number | null,
+        focus: (source: window.ShellWindow) => window.ShellWindow | number | null,
     ) {
         if (!window) return;
         const win = ext.windows.get(window);
@@ -211,27 +211,24 @@ export class Tiler {
         if (ext.auto_tiler && win.is_tilable(ext)) {
             if (this.queue.length === 2) return;
             this.queue.send(() => {
-                const focused = ext.focus_window();
-                if (focused) {
-                    // The window that the focused window is being moved onto
-                    const move_to = focus();
+                if (!ext.auto_tiler || !win.actor_exists() || !ext.auto_tiler.attached.contains(win.entity)) return;
 
-                    this.moving = true;
+                // The window or monitor that the moving window is being moved onto
+                const move_to = focus(win);
 
-                    if (ext.auto_tiler) {
-                        const s = ext.auto_tiler.find_stack(focused.entity);
-                        if (s) {
-                            this.move_from_stack(ext, s, focused, direction);
-                            this.moving = false;
-                            place_pointer();
-                            return;
-                        }
-                    }
+                this.moving = true;
 
-                    if (move_to !== null) this.move_auto(ext, focused, move_to, direction === Direction.Left);
+                const s = ext.auto_tiler.find_stack(win.entity);
+                if (s) {
+                    this.move_from_stack(ext, s, win, direction);
                     this.moving = false;
                     place_pointer();
+                    return;
                 }
+
+                if (move_to !== null) this.move_auto(ext, win, move_to, direction === Direction.Left);
+                this.moving = false;
+                place_pointer();
             });
         } else {
             this.swap_window = null;
@@ -330,7 +327,7 @@ export class Tiler {
         const inner = branch.inner as NodeStack;
 
         if (inner.entities.length === 1) {
-            ext.auto_tiler.toggle_stacking(ext);
+            ext.auto_tiler.toggle_stacking(ext, focused);
             this.overlay_watch(ext, focused);
             return;
         }
@@ -467,14 +464,16 @@ export class Tiler {
 
                 ext.auto_tiler.forest.arrange(ext, fork.workspace);
 
-                ext.register_fn(() => ext.set_overlay(window.rect()));
+                ext.register_fn(() => {
+                    if (window.actor_exists()) ext.set_overlay(window.rect());
+                });
             }
         }
     }
 
     overlay_watch(ext: Ext, window: window.ShellWindow) {
         ext.register_fn(() => {
-            if (window) {
+            if (window.actor_exists()) {
                 ext.set_overlay(window.rect());
                 window.activate(false);
             }
@@ -498,25 +497,25 @@ export class Tiler {
     resize_auto(ext: Ext, direction: Direction) {
         let mov1: [number, number, number, number], mov2: [number, number, number, number];
 
-        const hrow = ext.row_size;
-        const hcolumn = ext.column_size;
+        const column = ext.column_size;
+        const row = ext.row_size;
 
         switch (direction) {
             case Direction.Left:
-                mov1 = [hrow, 0, -hrow, 0];
-                mov2 = [0, 0, -hrow, 0];
+                mov1 = [column, 0, -column, 0];
+                mov2 = [0, 0, -column, 0];
                 break;
             case Direction.Right:
-                mov1 = [0, 0, hrow, 0];
-                mov2 = [-hrow, 0, hrow, 0];
+                mov1 = [0, 0, column, 0];
+                mov2 = [-column, 0, column, 0];
                 break;
             case Direction.Up:
-                mov1 = [0, hcolumn, 0, -hcolumn];
-                mov2 = [0, 0, 0, -hcolumn];
+                mov1 = [0, row, 0, -row];
+                mov2 = [0, 0, 0, -row];
                 break;
             default:
-                mov1 = [0, 0, 0, hcolumn];
-                mov2 = [0, -hcolumn, 0, hcolumn];
+                mov1 = [0, 0, 0, row];
+                mov2 = [0, -row, 0, row];
         }
 
         this.move_auto_(ext, new Rect.Rectangle(mov1), new Rect.Rectangle(mov2), (work_area, crect, mov) => {
@@ -809,6 +808,7 @@ export class Tiler {
 
     exit(ext: Ext) {
         this.queue.clear();
+        this.swap_window = null;
 
         if (this.window) {
             this.window = null;
@@ -822,6 +822,8 @@ export class Tiler {
     }
 
     snap(ext: Ext, win: window.ShellWindow) {
+        if (win.is_maximized() || win.meta.is_fullscreen() || win.meta.minimized) return;
+
         const mon_geom = ext.monitor_work_area(win.meta.get_monitor());
         if (mon_geom) {
             const rect = win.rect();
@@ -909,28 +911,25 @@ function move_window_or_monitor(
     ext: Ext,
     method: (ext: Ext, window: window.ShellWindow | null) => window.ShellWindow | null,
     direction: Meta.DisplayDirection,
-): () => window.ShellWindow | number | null {
-    return () => {
-        let next_window = method.call(ext.focus_selector, ext, null);
+): (source: window.ShellWindow) => window.ShellWindow | number | null {
+    return (source) => {
+        let next_window = method.call(ext.focus_selector, ext, source);
         next_window = next_window?.actor_exists() ? next_window : null;
 
-        // Check if a display exists between the next window and the focused window.
-        const focus = ext.focus_window();
-        if (focus) {
-            // Return display number if the next window didn't exist.
-            const next_monitor = locate_monitor(focus, direction);
-            if (!next_window) return next_monitor ? next_monitor[0] : null;
+        // Only tiled windows can receive the moved window; an unattached target would leave it detached.
+        if (next_window && !ext.auto_tiler?.attached.contains(next_window.entity)) next_window = null;
 
-            // If no monitor found, or next window is on the same display, pick the window.
-            if (!next_monitor || focus.meta.get_monitor() == next_window.meta.get_monitor()) return next_window;
+        // Check if a display exists between the next window and the moving window.
+        const next_monitor = locate_monitor(source, direction);
+        if (!next_window) return next_monitor ? next_monitor[0] : null;
 
-            // If the next window is not contained within the next display, return the display.
-            return Rect.Rectangle.from_meta(next_monitor[1]).contains(next_window.rect())
-                ? next_window
-                : next_monitor[0];
-        }
+        // If no monitor found, or next window is on the same display, pick the window.
+        if (!next_monitor || source.meta.get_monitor() == next_window.meta.get_monitor()) return next_window;
 
-        return next_window;
+        // If the next window is not contained within the next display, return the display.
+        return Rect.Rectangle.from_meta(next_monitor[1]).contains(next_window.rect())
+            ? next_window
+            : next_monitor[0];
     };
 }
 

@@ -6,6 +6,7 @@ import * as result from '../utils/result.js';
 import * as stack from './stack.js';
 import * as geom from '../utils/geom.js';
 import * as tiling from './tiling.js';
+import Meta from 'gi://Meta';
 
 import type { Entity } from '../core/ecs.js';
 import type { Ext } from '../extension.js';
@@ -27,6 +28,14 @@ export class AutoTiler {
     constructor(forest: Forest, attached: ecs.Storage<Entity>) {
         this.forest = forest;
         this.attached = attached;
+    }
+
+    window_fits_monitor(ext: Ext, win: ShellWindow, monitor: number): boolean {
+        if (typeof Meta.Window.prototype.get_min_size !== 'function') return true;
+
+        const area = ext.monitor_work_area(monitor);
+        const minimum = node.Node.window(win.entity).minimum_size(this.forest, ext, new Map());
+        return minimum.width <= area.width && minimum.height <= area.height;
     }
 
     /** Swap window associations in the auto-tiler when windows swap positions. */
@@ -157,7 +166,11 @@ export class AutoTiler {
                     rect.height -= ext.gap_outer + ext.gap_top;
 
                     fork.set_area(rect);
+                    fork.set_ratio(fork.length() / 2);
                 }
+
+                attachee.smart_gapped = false;
+                attacher.smart_gapped = false;
 
                 this.tile(ext, fork, fork.area.clone());
                 return true;
@@ -171,6 +184,8 @@ export class AutoTiler {
 
     /** Tile a window onto a workspace */
     attach_to_workspace(ext: Ext, win: ShellWindow, id: [number, number], cursor?: Rectangle) {
+        if (!this.window_fits_monitor(ext, win, id[0])) return;
+
         if (ext.should_ignore_workspace(id[0])) {
             id = [id[0], 0];
         }
@@ -197,7 +212,7 @@ export class AutoTiler {
                 }
                 onto ??= this.forest.largest_window_on(ext, toplevel);
             } else if (Array.from(ext.windows.values()).some(
-                w => w.known_workspace === id[1] && this.attached.contains(w.entity) && on_target_tree(w)
+                w => this.attached.contains(w.entity) && on_target_tree(w)
             )) {
                 let focus = ext.focus_window();
 
@@ -211,7 +226,6 @@ export class AutoTiler {
                 if (
                     placement !== 'largest' &&
                     focus &&
-                    focus.known_workspace === id[1] &&
                     focus.is_tilable(ext) &&
                     this.attached.contains(focus.entity) &&
                     on_target_tree(focus)
@@ -274,6 +288,18 @@ export class AutoTiler {
                     const rect = ext.monitor_work_area(fork.monitor);
                     fork.set_area(rect);
                     fork.smart_gapped = true;
+
+                    const branch = fork.left.inner;
+                    const entities =
+                        branch.kind === NodeKind.WINDOW
+                            ? [branch.entity]
+                            : branch.kind === NodeKind.STACK
+                              ? branch.entities
+                              : [];
+
+                    for (const entity of entities) {
+                        ext.windows.with(entity, (w) => (w.smart_gapped = true));
+                    }
                 }
 
                 this.tile(ext, fork, fork.area);
@@ -640,7 +666,15 @@ export class AutoTiler {
                 fork.left = node;
 
                 if (!fork.right) {
+                    const parent_entity = this.forest.parents.get(fork.entity);
+                    const parent_fork = parent_entity ? this.forest.forks.get(parent_entity) : null;
+
                     this.forest.reassign_to_parent(fork, node);
+
+                    if (parent_fork) {
+                        this.tile(ext, parent_fork, parent_fork.area);
+                        return;
+                    }
                 }
             }
         } else if (toggled && fork.right?.is_window(win.entity)) {

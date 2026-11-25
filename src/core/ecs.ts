@@ -82,7 +82,7 @@ export class Storage<T> {
     get_or(entity: Entity, init: () => T): T {
         let value = this.get(entity);
 
-        if (!value) {
+        if (value === null) {
             value = init();
             this.insert(entity, value);
         }
@@ -111,7 +111,7 @@ export class Storage<T> {
     /// Removes the component for this entity, if it exists
     remove(entity: Entity): T | null {
         const comp = this.get(entity);
-        if (comp) {
+        if (comp !== null) {
             this.store[entity[0]] = null;
         }
         return comp;
@@ -120,13 +120,13 @@ export class Storage<T> {
     /** Takes the component associated with the `entity`, and passes it into the `func` callback @param {Entity} entity @param {function} func */
     take_with<X>(entity: Entity, func: (component: T) => X): X | null {
         const component = this.remove(entity);
-        return component ? func(component) : null;
+        return component !== null ? func(component) : null;
     }
 
     /// Apply a function to the component when it exists
     with<X>(entity: Entity, func: (component: T) => X): X | null {
         const component = this.get(entity);
-        return component ? func(component) : null;
+        return component !== null ? func(component) : null;
     }
 }
 
@@ -143,7 +143,7 @@ export class Storage<T> {
 export class World {
     private entities_: Array<Entity>;
     private storages: Array<Storage<any>>;
-    private tags_: Array<any>;
+    private tags_: Array<Set<any>>;
     private free_slots: Set<number>;
 
     constructor() {
@@ -171,8 +171,12 @@ export class World {
     /// Fetches tags associated with an entity
     ///
     /// Tags are essentially a dense set of small components
-    tags(entity: Entity): any {
-        return this.tags_[entity[0]];
+    tags(entity: Entity): Set<any> | undefined {
+        const [slot, generation] = entity;
+        if (this.entities_[slot]?.[1] === generation && !this.free_slots.has(slot)) {
+            return this.tags_[slot];
+        }
+        return undefined;
     }
 
     /// Iterates across entities in the world
@@ -192,14 +196,14 @@ export class World {
 
         if (slot !== undefined) {
             this.free_slots.delete(slot);
-            var entity = this.entities_[slot];
-            entity[1] += 1;
-        } else {
-            var entity = entity_new(this.capacity, 0);
-            this.entities_.push(entity);
-            this.tags_.push(new Set());
+            const entity = entity_new(slot, this.entities_[slot][1] + 1);
+            this.entities_[slot] = entity;
+            return entity;
         }
 
+        const entity = entity_new(this.capacity, 0);
+        this.entities_.push(entity);
+        this.tags_.push(new Set());
         return entity;
     }
 
@@ -207,7 +211,9 @@ export class World {
     ///
     /// Sets the `id` of the entity to `null`, thus marking its slot as unused.
     delete_entity(entity: Entity) {
-        this.tags(entity).clear();
+        const tags = this.tags(entity);
+        if (!tags) return;
+        tags.clear();
         for (const storage of this.storages) {
             storage.remove(entity);
         }
@@ -217,17 +223,17 @@ export class World {
 
     /// Adds a new tag to the given entity
     add_tag(entity: Entity, tag: any) {
-        this.tags(entity).add(tag);
+        this.tags(entity)?.add(tag);
     }
 
     /// Returns `true` if this tag exists for the given entity
     contains_tag(entity: Entity, tag: any): boolean {
-        return this.tags(entity).has(tag);
+        return this.tags(entity)?.has(tag) ?? false;
     }
 
     /// Deletes a tag from the given entity
     delete_tag(entity: Entity, tag: any) {
-        this.tags(entity).delete(tag);
+        this.tags(entity)?.delete(tag);
     }
 
     /// Registers a new component storage for our world

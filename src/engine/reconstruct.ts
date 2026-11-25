@@ -11,6 +11,18 @@ import type { ShellWindow } from '../window/window.js';
 
 const { Stack } = stack;
 
+type Subtree =
+    | { kind: 'window'; window: ShellWindow }
+    | { kind: 'stack'; windows: ShellWindow[] }
+    | {
+          kind: 'split';
+          orientation: lib.Orientation;
+          area: Rectangle;
+          split: number;
+          left: Subtree;
+          right: Subtree;
+      };
+
 /** Reconstruct a tiling layout for all windows on a single [monitor, workspace] using BSP tree inspection. */
 export function reconstruct_workspace(
     tiler: AutoTiler,
@@ -21,62 +33,67 @@ export function reconstruct_workspace(
 ) {
     if (windows.length === 0) return;
 
+    const tree_workspace = ext.should_ignore_workspace(monitor) ? 0 : workspace;
+
     if (windows.length === 1) {
-        tiler.attach_to_monitor(ext, windows[0], [monitor, workspace], ext.settings.smart_gaps());
+        windows[0].known_workspace = tree_workspace;
+        tiler.attach_to_monitor(ext, windows[0], [monitor, tree_workspace], ext.settings.smart_gaps());
         return;
     }
 
-    const tolerance = 5 * ext.dpi;
-    const first_rect = windows[0].rect();
-    const all_stacked = windows.every(w => {
-        const r = w.rect();
-        return (
-            Math.abs(r.x - first_rect.x) <= tolerance &&
-            Math.abs(r.y - first_rect.y) <= tolerance &&
-            Math.abs(r.width - first_rect.width) <= tolerance &&
-            Math.abs(r.height - first_rect.height) <= tolerance
+    for (const window of windows) {
+        window.known_workspace = tree_workspace;
+    }
+
+    const work_area = ext.monitor_work_area(monitor);
+    const area = work_area.clone();
+    area.x += ext.gap_outer;
+    area.y += ext.gap_top;
+    area.width -= ext.gap_outer * 2;
+    area.height -= ext.gap_outer + ext.gap_top;
+
+    // Plan the whole tree before touching the forest, so an unsplittable layout
+    // cannot leave orphan forks or half-attached windows behind.
+    const plan = plan_subtree(ext, windows, area);
+
+    if (!plan) {
+        log.warn(
+            `BSP reconstruction: no clean split found for ${windows.length} windows, falling back to sequential tiling`,
         );
-    });
-
-    if (all_stacked) {
-        const primary = windows[0];
-        const stack_idx = tiler.forest.stacks.insert(new Stack(ext, primary.entity, workspace, monitor));
-        const stack_node = node.Node.stacked(primary.entity, stack_idx);
-        const inner = stack_node.inner as node.NodeStack;
-        for (let i = 1; i < windows.length; i++) {
-            inner.entities.push(windows[i].entity);
+        for (const win of windows) {
+            tiler.auto_tile(ext, win, true);
         }
-
-        const area = ext.monitor_work_area(monitor);
-        const [fork_entity, fork] = tiler.forest.create_fork(stack_node, null, area.clone(), workspace, monitor);
-        fork.is_toplevel = true;
-        tiler.forest.toplevel.set(`${fork_entity}`, [fork_entity, [monitor, workspace]]);
-
-        for (const ent of inner.entities) {
-            ext.on_tile_attach(fork_entity, ent);
-        }
-
-        populate_stack_tabs(tiler, ext, inner, primary);
         return;
     }
 
-    const root_area = ext.monitor_work_area(monitor);
-    if (!ext.settings.smart_gaps()) {
-        root_area.x += ext.gap_outer;
-        root_area.y += ext.gap_top;
-        root_area.width -= ext.gap_outer * 2;
-        root_area.height -= ext.gap_outer + ext.gap_top;
-    }
+    if (plan.kind === 'split') {
+        const root_node = build_subtree(tiler, ext, plan, monitor, tree_workspace);
+        if (!root_node || root_node.inner.kind !== node.NodeKind.FORK) return;
 
-    const root_node = subtree(ext, tiler, monitor, workspace, windows, root_area);
-    if (root_node && root_node.inner.kind === 1) {
         const root_fork_entity = root_node.inner.entity;
         const root_fork = tiler.forest.forks.get(root_fork_entity);
         if (root_fork) {
             root_fork.is_toplevel = true;
-            tiler.forest.toplevel.set(`${root_fork_entity}`, [root_fork_entity, [monitor, workspace]]);
+            tiler.forest.toplevel.set(`${root_fork_entity}`, [root_fork_entity, [monitor, tree_workspace]]);
         }
+        return;
     }
+
+    const smart_gapped = ext.settings.smart_gaps();
+    const root_area = smart_gapped ? work_area : area;
+    const branch = build_subtree(tiler, ext, plan, monitor, tree_workspace);
+    if (!branch) return;
+
+    const [fork_entity, fork] = tiler.forest.create_fork(branch, null, root_area.clone(), tree_workspace, monitor);
+    fork.is_toplevel = true;
+    fork.smart_gapped = smart_gapped;
+    tiler.forest.toplevel.set(`${fork_entity}`, [fork_entity, [monitor, tree_workspace]]);
+
+    for (const window of windows) {
+        window.smart_gapped = smart_gapped;
+    }
+
+    link_children(ext, tiler, fork_entity, branch);
 }
 
 function populate_stack_tabs(
@@ -89,18 +106,11 @@ function populate_stack_tabs(
     tiler.update_stack(ext, inner);
 }
 
-function subtree(
-    ext: Ext,
-    tiler: AutoTiler,
-    monitor: number,
-    workspace: number,
-    windows: ShellWindow[],
-    area: Rectangle,
-): node.Node | null {
+function plan_subtree(ext: Ext, windows: ShellWindow[], area: Rectangle): Subtree | null {
     if (windows.length === 0) return null;
 
     if (windows.length === 1) {
-        return node.Node.window(windows[0].entity);
+        return { kind: 'window', window: windows[0] };
     }
 
     const tolerance = 5 * ext.dpi;
@@ -116,16 +126,7 @@ function subtree(
     });
 
     if (is_stacked) {
-        const primary = windows[0];
-        const stack_idx = tiler.forest.stacks.insert(new Stack(ext, primary.entity, workspace, monitor));
-        const stack_node = node.Node.stacked(primary.entity, stack_idx);
-        const inner = stack_node.inner as node.NodeStack;
-        for (let i = 1; i < windows.length; i++) {
-            inner.entities.push(windows[i].entity);
-        }
-
-        populate_stack_tabs(tiler, ext, inner, primary);
-        return stack_node;
+        return { kind: 'stack', windows };
     }
 
     // Try a horizontal split (left/right groups)
@@ -147,6 +148,7 @@ function subtree(
 
         if (max_right <= min_left + tolerance) {
             const split = (max_right + min_left) / 2;
+            if (split <= area.x || split >= area.x + area.width) continue;
 
             const area_left = area.clone();
             area_left.width = split - area.x;
@@ -155,16 +157,11 @@ function subtree(
             area_right.x = split;
             area_right.width = area.x + area.width - split;
 
-            const left_node = subtree(ext, tiler, monitor, workspace, left_group, area_left);
-            const right_node = subtree(ext, tiler, monitor, workspace, right_group, area_right);
+            const left = plan_subtree(ext, left_group, area_left);
+            const right = plan_subtree(ext, right_group, area_right);
 
-            if (left_node && right_node) {
-                const [fork_entity, fork] = tiler.forest.create_fork(left_node, right_node, area, workspace, monitor);
-                fork.orientation = lib.Orientation.HORIZONTAL;
-                fork.set_ratio(area_left.width);
-                fork.prev_ratio = fork.length_left / fork.length();
-                link_children(ext, tiler, fork_entity, left_node, right_node);
-                return node.Node.fork(fork_entity);
+            if (left && right) {
+                return { kind: 'split', orientation: lib.Orientation.HORIZONTAL, area, split, left, right };
             }
         }
     }
@@ -188,6 +185,7 @@ function subtree(
 
         if (max_bottom <= min_top + tolerance) {
             const split = (max_bottom + min_top) / 2;
+            if (split <= area.y || split >= area.y + area.height) continue;
 
             const area_top = area.clone();
             area_top.height = split - area.y;
@@ -196,25 +194,55 @@ function subtree(
             area_bottom.y = split;
             area_bottom.height = area.y + area.height - split;
 
-            const top_node = subtree(ext, tiler, monitor, workspace, top_group, area_top);
-            const bottom_node = subtree(ext, tiler, monitor, workspace, bottom_group, area_bottom);
+            const top = plan_subtree(ext, top_group, area_top);
+            const bottom = plan_subtree(ext, bottom_group, area_bottom);
 
-            if (top_node && bottom_node) {
-                const [fork_entity, fork] = tiler.forest.create_fork(top_node, bottom_node, area, workspace, monitor);
-                fork.orientation = lib.Orientation.VERTICAL;
-                fork.set_ratio(area_top.height);
-                fork.prev_ratio = fork.length_left / fork.length();
-                link_children(ext, tiler, fork_entity, top_node, bottom_node);
-                return node.Node.fork(fork_entity);
+            if (top && bottom) {
+                return { kind: 'split', orientation: lib.Orientation.VERTICAL, area, split, left: top, right: bottom };
             }
         }
     }
 
-    log.warn(`BSP reconstruction: no clean split found for ${windows.length} windows, falling back to sequential tiling`);
-    for (const win of windows) {
-        tiler.auto_tile(ext, win, true);
-    }
     return null;
+}
+
+function build_subtree(
+    tiler: AutoTiler,
+    ext: Ext,
+    plan: Subtree,
+    monitor: number,
+    workspace: number,
+): node.Node | null {
+    switch (plan.kind) {
+        case 'window':
+            return node.Node.window(plan.window.entity);
+        case 'stack': {
+            const primary = plan.windows[0];
+            const stack_idx = tiler.forest.stacks.insert(new Stack(ext, primary.entity, workspace, monitor));
+            const stack_node = node.Node.stacked(primary.entity, stack_idx);
+            const inner = stack_node.inner as node.NodeStack;
+            for (let i = 1; i < plan.windows.length; i++) {
+                inner.entities.push(plan.windows[i].entity);
+            }
+
+            populate_stack_tabs(tiler, ext, inner, primary);
+            return stack_node;
+        }
+        case 'split': {
+            const left = build_subtree(tiler, ext, plan.left, monitor, workspace);
+            const right = build_subtree(tiler, ext, plan.right, monitor, workspace);
+            if (!left || !right) return null;
+
+            const [fork_entity, fork] = tiler.forest.create_fork(left, right, plan.area, workspace, monitor);
+            fork.orientation = plan.orientation;
+            fork.set_ratio(
+                plan.orientation === lib.Orientation.HORIZONTAL ? plan.split - plan.area.x : plan.split - plan.area.y,
+            );
+            fork.prev_ratio = fork.length_left / fork.length();
+            link_children(ext, tiler, fork_entity, left, right);
+            return node.Node.fork(fork_entity);
+        }
+    }
 }
 
 function link_children(

@@ -12,25 +12,36 @@ export enum PresetType {
     SPIRAL = 'spiral',
 }
 
+export function preset_windows(ext: Ext, workspace: number, monitor: number) {
+    const tiler = ext.auto_tiler;
+    if (!tiler) return [];
+
+    const tree_workspace = ext.should_ignore_workspace(monitor) ? 0 : workspace;
+    return Array.from(ext.windows.values()).filter(w => {
+        const fork_entity = tiler.attached.get(w.entity);
+        const fork = fork_entity ? tiler.forest.forks.get(fork_entity) : null;
+        return !!fork && fork.monitor === monitor && fork.workspace === tree_workspace;
+    });
+}
+
 export function apply_preset(ext: Ext, preset: PresetType, workspace: number, monitor: number) {
-    if (!ext.auto_tiler) return;
+    const tiler = ext.auto_tiler;
+    if (!tiler) return;
 
-    // Get all windows currently tiled on this workspace
-    const ws_windows = Array.from(ext.windows.values()).filter(
-        w => w.known_workspace === workspace && ext.auto_tiler!.attached.contains(w.entity)
-    );
-
+    const forest = tiler.forest;
+    const tree_workspace = ext.should_ignore_workspace(monitor) ? 0 : workspace;
+    const ws_windows = preset_windows(ext, workspace, monitor);
     if (ws_windows.length < 2) return;
 
     // Sort by entity ID or their current coordinates to keep ordering stable
     ws_windows.sort((a, b) => a.rect().x - b.rect().x || a.rect().y - b.rect().y);
 
-    const forest = ext.auto_tiler.forest;
-
     // 1. Detach all windows from current tree (but keep ignore_detach so they don't get unmanaged)
     for (const win of ws_windows) {
         win.ignore_detach = true;
-        ext.auto_tiler.detach_window(ext, win.entity);
+        win.known_workspace = tree_workspace;
+        tiler.detach_window(ext, win.entity);
+        win.smart_gapped = false;
     }
 
     const area = ext.monitor_work_area(monitor);
@@ -42,16 +53,16 @@ export function apply_preset(ext: Ext, preset: PresetType, workspace: number, mo
     const entities = ws_windows.map(w => w.entity);
 
     // 2. Build the preset tree topology
-    const [toplevel_entity, toplevel_fork] = build_topology(forest, preset, entities, area, workspace, monitor);
+    const [toplevel_entity, toplevel_fork] = build_topology(forest, preset, entities, area, tree_workspace, monitor);
 
     // 3. Mark toplevel and set parents for all sub-forks
     if (toplevel_fork) {
         const sid = `${toplevel_entity}`;
         forest.string_reps.insert(toplevel_entity, sid);
-        toplevel_fork.set_toplevel(forest, toplevel_entity, sid, [monitor, workspace]);
+        toplevel_fork.set_toplevel(forest, toplevel_entity, sid, [monitor, tree_workspace]);
 
         // Register each window with its parent fork
-        register_parents(forest, ext.auto_tiler.attached, toplevel_entity, toplevel_fork);
+        register_parents(forest, tiler.attached, toplevel_entity, toplevel_fork);
 
         // 4. Measure and Tile!
         forest.tile(ext, toplevel_fork, area);

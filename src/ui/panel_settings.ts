@@ -23,7 +23,7 @@ import GLib from 'gi://GLib';
 
 import { get_current_path } from '../utils/paths.js';
 import { isGnome50 } from './workspace_switcher_style.js';
-import { apply_preset, PresetType } from '../engine/presets.js';
+import { apply_preset, preset_windows, PresetType } from '../engine/presets.js';
 
 
 
@@ -150,6 +150,18 @@ export class Indicator {
         this.toggle_tiled = tiled(ext);
         bm.addMenuItem(this.toggle_tiled);
 
+        // Menus can stay open across workspace or settings changes made
+        // elsewhere; resync the rows that mirror external state when shown.
+        bm.connect('open-state-changed', (_menu: any, open: boolean) => {
+            if (!open) return;
+            const enabled = !ext._ext_soft_disabled;
+            ext._indicator_updating = true;
+            this.toggle_tiled.setToggleState(enabled);
+            ext._indicator_updating = false;
+            if (this.toggle_tiled.updateIcon) this.toggle_tiled.updateIcon(enabled);
+            this.toggle_active.setToggleState(ext.settings.active_hint());
+            this.update_workspace_tiling_state();
+        });
     }
 
     update_workspace_tiling_state() {
@@ -170,15 +182,8 @@ export class Indicator {
 
 
             if (this.presets_item) {
-                if (ext.auto_tiler) {
-                    const workspace_windows = Array.from(ext.windows.values()).filter(
-                        w => w.known_workspace === workspace && ext.auto_tiler!.attached.contains(w.entity)
-                    );
-                    const enabled = workspace_windows.length >= 2 && workspace_windows.length <= 6;
-                    this.presets_item.setSensitive(enabled);
-                } else {
-                    this.presets_item.setSensitive(false);
-                }
+                const count = preset_windows(ext, workspace, monitor).length;
+                this.presets_item.setSensitive(count >= 2 && count <= 6);
             }
             // Update panel icon to reflect current workspace tiling state
             if (ext.auto_tiler && tiled) {
@@ -199,7 +204,7 @@ function settings_button(menu: any): any {
     const icon = new St.Icon({
         icon_name: 'preferences-system-symbolic',
         icon_size: 16,
-        style_class: 'popup-menu-icon'
+        style_class: 'popup-menu-icon o-tiling-menu-icon'
     });
     item.insert_child_at_index(icon, 0);
 
@@ -222,7 +227,7 @@ function floating_window_exceptions(ext: Ext, menu: any): any {
     const icon = new St.Icon({
         icon_name: 'go-next-symbolic',
         icon_size: 16,
-        style_class: 'popup-menu-icon'
+        style_class: 'popup-menu-icon o-tiling-menu-icon'
     });
 
     item.insert_child_at_index(icon, 0);
@@ -253,7 +258,7 @@ function number_entry(
         const icon = new St.Icon({
             icon_name: icon_name,
             icon_size: 16,
-            style_class: 'popup-menu-icon'
+            style_class: 'popup-menu-icon o-tiling-menu-icon'
         });
         item.add_child(icon);
     }
@@ -330,7 +335,7 @@ function toggle(
         const icon = new St.Icon({
             icon_name: icon_name,
             icon_size: 16,
-            style_class: 'popup-menu-icon',
+            style_class: 'popup-menu-icon o-tiling-menu-icon',
         });
 
         item.insert_child_at_index(icon, 1);
@@ -577,6 +582,7 @@ export class WorkspaceNumberIndicator {
         this._ovBtn = new St.Button({
             style_class: 'o-tiling-ws-overview-btn',
             child: icon,
+            accessible_name: _('Overview'),
             y_align: Clutter.ActorAlign.CENTER,
             style: `border-radius: ${radius}px;`,
         });
@@ -664,6 +670,7 @@ export class WorkspaceNumberIndicator {
             const btn = new St.Button({
                 style_class: 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active',
                 child: label,
+                accessible_name: _('Workspace %d of %d').format(current + 1, total),
                 y_align: Clutter.ActorAlign.CENTER,
             });
             if (activeStyle === 'pill') {
@@ -698,6 +705,7 @@ export class WorkspaceNumberIndicator {
 
                 const btn = new St.Button({
                     style_class: 'o-tiling-ws-dot',
+                    accessible_name: _('Workspace %d').format(idx + 1),
                     y_align: Clutter.ActorAlign.CENTER,
                 });
 
@@ -752,6 +760,7 @@ export class WorkspaceNumberIndicator {
             const btn = new St.Button({
                 style_class: 'o-tiling-ws-btn',
                 child: label,
+                accessible_name: _('Workspace %d').format(idx + 1),
                 y_align: Clutter.ActorAlign.CENTER,
             });
 
@@ -812,6 +821,7 @@ export class WorkspaceNumberIndicator {
                 return;
             }
             this._indexLabel.text = `${current + 1} / ${total}`;
+            btn.accessible_name = _('Workspace %d of %d').format(current + 1, total);
             if (activeStyle === 'pill') {
                 btn.remove_style_class_name('o-tiling-ws-btn-active-outline');
                 btn.add_style_class_name('o-tiling-ws-btn-active-pill');
@@ -919,6 +929,9 @@ export class WorkspaceNumberIndicator {
 
 export const QuickSettingsToggle = GObject.registerClass(
 class QuickSettingsToggle extends QuickMenuToggle {
+    _workspaceTiled: any;
+    _activeHint: any;
+
     constructor(ext: Ext) {
         
         const startIcon = ext.settings.tile_by_default()
@@ -937,16 +950,30 @@ class QuickSettingsToggle extends QuickMenuToggle {
         });
 
         this.menu.setHeader(startIcon, _('O-Tiling'), _('Tiling Window Management'));
-        this.menu.addMenuItem(workspace_tiled(ext));
+        this._workspaceTiled = workspace_tiled(ext);
+        this.menu.addMenuItem(this._workspaceTiled);
         this.menu.addMenuItem(new PopupSeparatorMenuItem());
-        this.menu.addMenuItem(toggle(
+        this._activeHint = toggle(
             _('Active Hint'),
             ext.settings.active_hint(),
             'focus-windows-symbolic',
             (state) => ext.settings.set_active_hint(state),
-        ));
+        );
+        this.menu.addMenuItem(this._activeHint);
         this.menu.addMenuItem(new PopupSeparatorMenuItem());
         this.menu.addMenuItem(settings_button(this.menu));
+
+        // These rows mirror settings that can change from the panel menu or
+        // preferences while this menu is closed; refresh them when it opens.
+        this.menu.connect('open-state-changed', (_menu: any, open: boolean) => {
+            if (!open) return;
+            const tiled = ext.is_workspace_tiled(ext.active_workspace());
+            ext._indicator_updating = true;
+            this._workspaceTiled.setToggleState(tiled);
+            ext._indicator_updating = false;
+            if (this._workspaceTiled.updateIcon) this._workspaceTiled.updateIcon(tiled);
+            this._activeHint.setToggleState(ext.settings.active_hint());
+        });
     }
 
     updateIcon(gicon: any): void {
@@ -990,6 +1017,10 @@ class QuickSettingsIndicator extends SystemIndicator {
 
     destroy() {
         for (const item of this.quickSettingsItems) {
+            // QuickMenuToggle.menu is not a child actor, so destroying the
+            // toggle leaves its menu (and its constraints on the toggle) in
+            // the quick-settings overlay. Destroy it explicitly.
+            item.menu?.destroy();
             item.destroy();
         }
         this.quickSettingsItems = [];

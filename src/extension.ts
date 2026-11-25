@@ -140,7 +140,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     _ext_soft_disabled: boolean = false; // True when the user has soft-disabled the extension from the panel
     private _focused_signal_connected: boolean = false;
     private _restack_source: number | null = null;
-    private _schedule_idle_sources: Set<number> = new Set();
+    private readonly tile_checks = new Map<Window.ShellWindow, { target: Rectangle; source: SignalID }>();
+    private readonly geometry_rejected = new WeakSet<Window.ShellWindow>();
     private _settings_signal_ids: Array<[any, number]> = [];
     private _log_level_cleanup: (() => void) | null = null;
 
@@ -200,7 +201,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     monitors: Ecs.Storage<[number, number]> = this.register_storage(); // Store for keeping track of which monitor + workspace a window is on
 
-    movements: Ecs.Storage<Rect.Rectangle> = this.register_storage(); // Stores movements that have been queued
+    movements: Ecs.Storage<Events.PendingMovement> = this.register_storage();
 
     names: Ecs.Storage<string> = this.register_storage(); // Store for names associated with windows
 
@@ -212,7 +213,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     windows: Ecs.Storage<Window.ShellWindow> = this.register_storage(); // Primary storage for the window entities, containing the actual window
 
-    window_signals: Ecs.Storage<Array<SignalID>> = this.register_storage(); // Signals which have been registered for each window
+    window_signals: Ecs.Storage<Array<SignalID>> = this.register_storage(); // Meta.Window signal IDs
+    private window_once_signals: Ecs.Storage<Set<[GObject.Object, SignalID]>> = this.register_storage();
+    private readonly waiting_for_first_frame = new Map<Window.ShellWindow, SignalID | null>();
 
     // Systems
 
@@ -243,6 +246,9 @@ export class Ext extends Ecs.System<ExtEvent> {
     private _original_focus_change_on_pointer_rest: boolean | null = null;
     private _destroyed: boolean = false;
     private _startup_complete_id: number = 0;
+    private _startup_overview_id: number = 0;
+    private _resume_auto_tiling = false;
+    private _edge_tiling_before_override: GLib.Variant | null | undefined;
     private _osk_paused_entity: Entity | null = null;
     /** True while a bulk re-tile rebuild is in progress; suppresses move animation. */
     _batch_moving: boolean = false;
@@ -255,6 +261,7 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     register(event: ExtEvent): void {
+        if (this._destroyed || this._ext_soft_disabled) return;
         super.register(event);
     }
 
@@ -306,7 +313,9 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.load_settings();
         load_theme();
 
-        this.conf.reload().catch((e: any) => log.error(e));
+        this.conf.reload().then(() => {
+            this.register_fn(() => this.tiling_config_reapply());
+        }).catch((e: any) => log.error(e));
 
         if (this.settings.int) {
             const id1 = this.settings.int.connect("changed::gtk-theme", () => {
@@ -329,6 +338,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // Workspace switcher style — react to toggle and accent-color changes
         const id_ws_style = this.settings.ext.connect('changed::workspace-switcher-style', () => {
+            if (this._ext_soft_disabled) return;
             this.toggle_workspace_switcher_style(this.settings.workspace_switcher_style());
         });
         this._settings_signal_ids.push([this.settings.ext, id_ws_style]);
@@ -341,12 +351,14 @@ export class Ext extends Ecs.System<ExtEvent> {
 
 
         const id_theme_style = this.settings.ext.connect('changed::theme-consistency-style', () => {
+            if (this._ext_soft_disabled) return;
             this.toggle_theme_consistency(this.settings.theme_consistency_style());
         });
         this._settings_signal_ids.push([this.settings.ext, id_theme_style]);
 
         // Panel transparency settings signals
         const id_panel_trans = this.settings.ext.connect('changed::panel-transparency', () => {
+            if (this._ext_soft_disabled) return;
             this.toggle_panel_transparency(this.settings.panel_transparency());
             // Recompute top gap when transparency is toggled on/off
             this.on_gap_top();
@@ -411,6 +423,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // Workspace animation style — static wallpaper + window swing
         const id_ws_anim = this.settings.ext.connect('changed::workspace-animation-style', () => {
+            if (this._ext_soft_disabled) return;
             this.toggle_workspace_animation(this.settings.workspace_animation_style() as AnimationStyle);
         });
         this._settings_signal_ids.push([this.settings.ext, id_ws_anim]);
@@ -450,7 +463,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             if ((Main.layoutManager as any)._startingUp) {
                 // Intercept any show attempts during the rest of the startup process
-                const showingId = Main.overview.connect('showing', () => {
+                this._startup_overview_id = Main.overview.connect('showing', () => {
                     if ((Main.layoutManager as any)._startingUp) {
                         Main.overview.hide();
                     }
@@ -460,10 +473,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                     // Final hide check in case it managed to show up
                     if (Main.overview.visible) Main.overview.hide();
 
-                    // Cleanup the showing interceptor
-                    Main.overview.disconnect(showingId);
-                    Main.layoutManager.disconnect(this._startup_complete_id);
-                    this._startup_complete_id = 0;
+                    this.stop_skipping_startup_overview();
                 });
             }
         }
@@ -510,27 +520,39 @@ export class Ext extends Ecs.System<ExtEvent> {
         const win = this.windows.get(entity);
         if (!win) return;
 
-        const win_sigs = this.window_signals.get(entity);
-        if (win_sigs) {
-            for (const sig of win_sigs) {
-                if (sig) win.meta.disconnect(sig);
+        this.cancel_size_request(win);
+        this.cancel_tile_check(win);
+        this.finish_first_frame_wait(win);
+        this.window_signals.take_with(entity, (signals) => {
+            for (const signal of signals) {
+                win.meta.disconnect(signal);
             }
-        }
-
-        const size_sigs = this.size_signals.get(entity);
-        if (size_sigs) {
-            for (const sig of size_sigs) {
-                if (sig) win.meta.disconnect(sig);
+        });
+        this.window_once_signals.take_with(entity, (signals) => {
+            for (const [object, signal] of signals) {
+                object.disconnect(signal);
             }
-        }
-
+        });
         win.destroy();
     }
 
+    private stop_skipping_startup_overview() {
+        if (this._startup_overview_id) {
+            Main.overview.disconnect(this._startup_overview_id);
+            this._startup_overview_id = 0;
+        }
+        if (this._startup_complete_id) {
+            Main.layoutManager.disconnect(this._startup_complete_id);
+            this._startup_complete_id = 0;
+        }
+    }
+
     destroy() {
+        this._destroyed = true;
         this.unset_grab_op();
         this.executor.stop();
-        this._destroyed = true;
+        this.stop_skipping_startup_overview();
+        this.restore_edge_tiling();
 
         if (this._original_focus_change_on_pointer_rest !== null && this.settings.mutter) {
             try {
@@ -616,22 +638,12 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
         this._timeouts = {};
 
-        // Clean up schedule_idle timeout sources
-        for (const src of this._schedule_idle_sources) {
-            utils.source_remove(src);
-        }
-        this._schedule_idle_sources.clear();
-
         // Clean up pending size request timers
         for (const [, src] of this.size_requests) {
             utils.source_remove(src);
         }
         this.size_requests.clear();
 
-        if (this._startup_complete_id) {
-            Main.layoutManager.disconnect(this._startup_complete_id);
-            this._startup_complete_id = 0;
-        }
     }
 
     // System interface
@@ -672,7 +684,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                         return;
                     }
 
-                    const { x, y, width, height } = movement;
+                    const { x, y, width, height } = movement.rect;
 
                     this.window_animation_handler.applyMove(actor as any, x, y, width, height, () => {
                         // On X11 with Mutter 48, move_resize_frame alone can resize without moving (GNOME Terminal, #126).
@@ -681,6 +693,9 @@ export class Ext extends Ecs.System<ExtEvent> {
                         }
                         window.meta.move_resize_frame(true, x, y, width, height);
                     }, this._batch_moving);
+
+                    if (movement.tile) this.check_tile_geometry(win, movement.tile);
+                    else this.cancel_tile_check(win);
 
                     let dest_monitor = display.get_monitor_index_for_rect(new Mtk.Rectangle({ x, y, width, height }));
                     if (dest_monitor < 0) dest_monitor = win.meta.get_monitor();
@@ -729,10 +744,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                             const attachment = this.auto_tiler.attached.get(win.entity);
                             if (attachment) {
                                 if (!win.meta.is_fullscreen()) {
-                                    const fork = this.auto_tiler.forest.forks.get(win.entity);
-                                    if (fork) {
-                                        this.auto_tiler.reflow(this, win.entity);
-                                    }
+                                    this.auto_tiler.reflow(this, win.entity);
                                     if (win.stack !== null) {
                                         this.auto_tiler.forest.stacks.get(win.stack)?.set_visible(true);
                                     }
@@ -748,14 +760,6 @@ export class Ext extends Ecs.System<ExtEvent> {
                         break;
                 }
 
-                break;
-
-            /** Window Create Event */
-            case 3:
-                const actor = event.window.get_compositor_private() as Clutter.Actor;
-                if (!actor) return;
-
-                this.on_window_create(event.window, actor);
                 break;
 
             /** Stateless global events */
@@ -838,13 +842,21 @@ export class Ext extends Ecs.System<ExtEvent> {
         return signal;
     }
 
+    private connect_window_once(win: Window.ShellWindow, object: GObject.Object, signal: string, callback: () => void) {
+        const signals = this.window_once_signals.get_or(win.entity, () => new Set());
+        const connection: [GObject.Object, SignalID] = [object, object.connect(signal, () => {
+            object.disconnect(connection[1]);
+            signals.delete(connection);
+            callback();
+        })];
+        signals.add(connection);
+    }
+
     connect_meta(win: Window.ShellWindow, signal: string, callback: (...args: any[]) => void): number {
         const id = win.meta.connect(signal, () => {
             if (win.actor_exists()) callback();
         });
-
         this.window_signals.get_or(win.entity, () => []).push(id);
-
         return id;
     }
 
@@ -855,6 +867,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     connect_window(win: Window.ShellWindow) {
+        if (this.size_signals.contains(win.entity)) return;
+
         const size_event = () => {
             if (Window.clutter_focus_is_shell_panel()) return;
 
@@ -880,6 +894,12 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             this.connect_size_signal(win, 'position-changed', size_event),
 
+            this.connect_size_signal(win, 'notify::resizeable', () => {
+                if (win.meta.resizeable) this.geometry_rejected.delete(win);
+                this.on_window_tilability_changed(win);
+                size_event();
+            }),
+
             this.connect_size_signal(win, 'notify::minimized', () => {
                 this.register(Events.window_event(win, WindowEvent.Minimize));
             }),
@@ -892,6 +912,63 @@ export class Ext extends Ecs.System<ExtEvent> {
         if (pending !== undefined) {
             utils.source_remove(pending);
             this.size_requests.delete(win.meta);
+        }
+    }
+
+    private cancel_tile_check(win: Window.ShellWindow) {
+        const check = this.tile_checks.get(win);
+        if (!check) return;
+        utils.source_remove(check.source);
+        this.tile_checks.delete(win);
+    }
+
+    private tile_contains_frame(win: Window.ShellWindow, target: Rectangle): boolean {
+        const frame = win.meta.get_frame_rect();
+        const tolerance = 2;
+        return frame.width > 0 && frame.height > 0 &&
+            frame.x >= target.x - tolerance && frame.y >= target.y - tolerance &&
+            frame.x + frame.width <= target.x + target.width + tolerance &&
+            frame.y + frame.height <= target.y + target.height + tolerance;
+    }
+
+    private check_tile_geometry(win: Window.ShellWindow, target: Rectangle) {
+        const tiler = this.auto_tiler;
+        if (!tiler?.attached.contains(win.entity)) {
+            this.cancel_tile_check(win);
+            return;
+        }
+
+        if (this.tile_contains_frame(win, target)) {
+            this.cancel_tile_check(win);
+        } else if (!this.tile_checks.get(win)?.target.eq(target)) {
+            this.cancel_tile_check(win);
+            // Wayland clients apply resize requests asynchronously.
+            const source = GLib.timeout_add(GLib.PRIORITY_LOW, 900, () => {
+                if (this.movements.contains(win.entity)) return GLib.SOURCE_CONTINUE;
+                const fork = this.auto_tiler === tiler ? tiler.get_parent_fork(win.entity) : null;
+                if (fork && win.actor_exists() &&
+                    !this.should_pause_tiling_for_window(win) && !win.meta.minimized &&
+                    !win.meta.is_fullscreen() && !win.is_maximized() && !win.grab &&
+                    !this.tile_contains_frame(win, target)) {
+                    // A new window can make both branches miss their bounds. Let it release
+                    // its tile first so an existing window has a chance to fit the revised layout.
+                    const sequence = win.meta.get_stable_sequence();
+                    for (const [newer, check] of this.tile_checks) {
+                        if (!newer.actor_exists() || newer.meta.get_stable_sequence() <= sequence) continue;
+                        const other_fork = tiler.get_parent_fork(newer.entity);
+                        if (other_fork?.monitor === fork.monitor && other_fork.workspace === fork.workspace &&
+                            !this.tile_contains_frame(newer, check.target)) {
+                            return GLib.SOURCE_CONTINUE;
+                        }
+                    }
+                    this.geometry_rejected.add(win);
+                    log.debug(`Window did not fit its tile, floating it until tiling is retried: ${win.title()}`);
+                    tiler.detach_window(this, win.entity);
+                }
+                this.tile_checks.delete(win);
+                return GLib.SOURCE_REMOVE;
+            });
+            this.tile_checks.set(win, { target, source });
         }
     }
 
@@ -1274,11 +1351,7 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.disabled_workspaces.delete(id);
             if (this.auto_tiler) {
                 for (const window of this.windows.values()) {
-                    if (window.workspace_id() === id && window.is_tilable(this)) {
-                        if (!this.auto_tiler.attached.contains(window.entity)) {
-                            this.auto_tiler.auto_tile(this, window);
-                        }
-                    }
+                    if (window.workspace_id() === id) this.reconcile_window_tiling(window);
                 }
             }
         } else {
@@ -1300,8 +1373,10 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     on_destroy(win: Entity) {
+        if (this.grab_op && Ecs.entity_eq(win, this.grab_op.entity)) this.unset_grab_op();
+
         // Exit tiling adjustment mode on window destroy.
-        if (this.tiler.window !== null && win == this.tiler.window) this.tiler.exit(this);
+        if (this.tiler.window !== null && Ecs.entity_eq(win, this.tiler.window)) this.tiler.exit(this);
 
         const [prev_a, prev_b] = this.prev_focused;
 
@@ -1315,28 +1390,8 @@ export class Ext extends Ecs.System<ExtEvent> {
         const window = this.windows.get(win);
         if (!window) return;
 
-        const old_size_request = this.size_requests.get(window.meta);
-        if (old_size_request) {
-            utils.source_remove(old_size_request);
-            this.size_requests.delete(window.meta);
-        }
-
         const stack = window.stack;
-
-
-        this.window_signals.take_with(win, (signals) => {
-            for (const signal of signals) {
-                if (window.meta && signal) {
-                    try {
-                        window.meta.disconnect(signal);
-                    } catch (e) {
-                        log.warn(`Failed to disconnect window signal in untrack: ${e}`);
-                    }
-                }
-            }
-        });
-
-        window.destroy();
+        this.teardown_window(win);
 
         if (this.auto_tiler) {
             const entity = this.auto_tiler.attached.get(win);
@@ -1668,6 +1723,21 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Triggered when a grab operation has been ended */
     on_grab_end(meta: Meta.Window, op?: any, drop_cursor?: Rect.Rectangle) {
+        const win = this.get_window(meta);
+        if (!win) {
+            this.unset_grab_op();
+            return;
+        }
+        win.grab = false;
+
+        if (!win.is_tilable(this) || (this.auto_tiler && !this.auto_tiler.attached.contains(win.entity))) {
+            if (win.is_eligible_for_tiling(this) && this.settings.snap_to_grid()) {
+                this.tiler.snap(this, win);
+            }
+            this.unset_grab_op();
+            return;
+        }
+
         // Guard: Skip if grab_op is null on a non-overview drag to prevent handling a double-fired drop.
         if (this.grab_op === null && op !== undefined) {
             return;
@@ -1676,17 +1746,6 @@ export class Ext extends Ecs.System<ExtEvent> {
         // Capture cursor NOW, before any deferred execution moves it.
         if (!drop_cursor) {
             drop_cursor = cursor_rect();
-        }
-
-        const win = this.get_window(meta);
-
-        if (win !== null) {
-            win.grab = false;
-        }
-
-        if (null === win || (!win.is_tilable(this) && !win.is_eligible_for_tiling(this))) {
-            this.unset_grab_op();
-            return;
         }
 
         this.on_grab_end_(win, op, drop_cursor);
@@ -1848,26 +1907,12 @@ export class Ext extends Ecs.System<ExtEvent> {
             // get the current window rect
             const rect = win.rect();
 
-            let h_ratio: number = 1;
-            let w_ratio: number = 1;
-
-            h_ratio = next_area.height / prev_area.height;
-            rect.height = rect.height * h_ratio;
-
-            w_ratio = next_area.width / prev_area.width;
-            rect.width = rect.width * w_ratio;
-
-            if (next_area.x < prev_area.x) {
-                rect.x = ((next_area.x + rect.x - prev_area.x) / prev_area.width) * next_area.width;
-            } else if (next_area.x > prev_area.x) {
-                rect.x = (rect.x / prev_area.width) * next_area.width + next_area.x;
-            }
-
-            if (next_area.y < prev_area.y) {
-                rect.y = ((next_area.y + rect.y - prev_area.y) / prev_area.height) * next_area.height;
-            } else if (next_area.y > prev_area.y) {
-                rect.y = (rect.y / prev_area.height) * next_area.height + next_area.y;
-            }
+            const h_ratio = next_area.height / prev_area.height;
+            const w_ratio = next_area.width / prev_area.width;
+            rect.x = Math.round(next_area.x + (rect.x - prev_area.x) * w_ratio);
+            rect.y = Math.round(next_area.y + (rect.y - prev_area.y) * h_ratio);
+            rect.width = Math.round(rect.width * w_ratio);
+            rect.height = Math.round(rect.height * h_ratio);
 
             if (this.auto_tiler) {
                 if (this.is_floating(win)) {
@@ -1893,16 +1938,20 @@ export class Ext extends Ecs.System<ExtEvent> {
         const next_monitor = Tiling.locate_monitor(win, direction);
 
         if (next_monitor !== null) {
-            if (this.auto_tiler && !this.is_floating(win)) {
+            win.activate_after_move = true;
+            const tiler = this.auto_tiler;
+            if (tiler?.attached.contains(win.entity)) {
                 win.ignore_detach = true;
-                this.auto_tiler.detach_window(this, win.entity);
-                this.auto_tiler.attach_to_workspace(this, win, [next_monitor[0], win.workspace_id()]);
+                tiler.detach_window(this, win.entity);
+            }
+
+            if (tiler && win.is_tilable(this) && this.is_workspace_tiled(win.workspace_id()) &&
+                tiler.window_fits_monitor(this, win, next_monitor[0])) {
+                tiler.attach_to_workspace(this, win, [next_monitor[0], win.workspace_id()]);
             } else {
                 this.workspace_window_move(win, prev_monitor, next_monitor[0]);
             }
         }
-
-        win.activate_after_move = true;
     }
 
     /** Places window onto the nearest window of a given workspace */
@@ -1919,9 +1968,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         for (const [entity, window] of this.windows.iter()) {
             const other_monitor = window.meta.get_monitor();
-            const other_index = window.meta.get_workspace().index();
+            const other_index = window.meta.get_workspace()?.index();
             if (
-                !this.contains_tag(entity, Tags.Floating) &&
+                auto_tiler.attached.contains(entity) && !window.meta.minimized &&
                 other_monitor == monitor &&
                 other_index === index &&
                 !Ecs.entity_eq(win.entity, window.entity)
@@ -1936,32 +1985,24 @@ export class Ext extends Ecs.System<ExtEvent> {
             }
         }
 
-        if (nearest_window === null) {
+        if (nearest_window === null || !auto_tiler.attach_to_window(this, nearest_window, win, { src }, false)) {
             auto_tiler.attach_to_workspace(this, win, [monitor, index]);
-        } else {
-            auto_tiler.attach_to_window(this, nearest_window, win, { src }, false);
         }
     }
 
     private workspace_move_window_to(win: Window.ShellWindow, neighbor: Meta.Workspace) {
         const monitor = win.meta.get_monitor();
-        if (this.auto_tiler && win.is_tilable(this)) {
+        if (this.auto_tiler && win.is_tilable(this) && !win.meta.minimized &&
+            this.is_workspace_tiled(neighbor.index())) {
             win.ignore_detach = true;
-
             this.workspace_place_on_nearest_window(this.auto_tiler, win, neighbor, monitor);
-
-            if (win.meta.minimized) {
-                this.size_signals_block(win);
-                win.meta.change_workspace_by_index(neighbor.index(), false);
-                this.size_signals_unblock(win);
-            }
+            win.activate_after_move = true;
         } else {
             this.workspace_window_move(win, monitor, monitor);
         }
 
         this.workspace_active.set(neighbor.index(), win.entity);
 
-        win.activate_after_move = true;
     }
 
     switch_to_workspace_index(index: number) {
@@ -2072,14 +2113,13 @@ export class Ext extends Ecs.System<ExtEvent> {
         if (!meta) return;
         const win = this.get_window(meta);
         if (win) {
-            win.grab = true;
-
-            if (win.is_tilable(this)) {
+            if (win.is_tilable(this) && (!this.auto_tiler || this.auto_tiler.attached.contains(win.entity))) {
                 const entity = win.entity;
                 const rect = win.rect();
 
                 this.unset_grab_op();
 
+                win.grab = true;
                 this.grab_op = new GrabOp.GrabOp(entity, rect);
 
                 this.size_signals_block(win);
@@ -2267,7 +2307,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
                 win.was_attached_to = [attached, attachment];
                 this.auto_tiler.detach_window(this, win.entity);
-            } else if (!this.contains_tag(win.entity, Tags.Floating)) {
+            } else if (win.is_tilable(this) && this.is_workspace_tiled(win.workspace_id())) {
                 if (win.was_attached_to) {
                     const [entity, attachment] = win.was_attached_to;
                     delete win.was_attached_to;
@@ -2275,7 +2315,8 @@ export class Ext extends Ecs.System<ExtEvent> {
                     const tiler = this.auto_tiler;
 
                     const fork = tiler.forest.forks.get(entity);
-                    if (fork) {
+                    const [monitor, workspace] = this.workspace_id(win);
+                    if (fork && fork.monitor === monitor && fork.workspace === workspace) {
                         if (typeof attachment === 'boolean') {
                             tiler.forest.attach_fork(this, fork, win.entity, attachment);
                             tiler.tile(this, fork, fork.area);
@@ -2284,7 +2325,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                             const stack = tiler.forest.stacks.get(attachment);
                             if (stack) {
                                 const stack_info = tiler.find_stack(stack.active);
-                                if (stack_info) {
+                                if (stack_info?.[0] === fork) {
                                     const node = stack_info[1].inner as node.NodeStack;
 
                                     win.stack = attachment;
@@ -2375,23 +2416,43 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
     }
 
-    on_window_create(window: Meta.Window, actor: Clutter.Actor) {
+    on_window_create(window: Meta.Window) {
         const win = this.get_window(window);
-        if (win) {
-            const entity = win.entity;
-
-
-
-            actor.connect('destroy', () => {
-                this.on_destroy(entity);
-
-                return false;
-            });
-
-            if (win.is_tilable(this)) {
-                this.connect_window(win);
+        const actor = window.get_compositor_private() as Clutter.Actor | null;
+        if (win && actor) {
+            const pointer = this.auto_tiler && !this.init && this.settings.new_window_placement() === 'pointer'
+                ? this.cursor_status()
+                : undefined;
+            const suppress_hint = this.auto_tiler && win.is_tilable(this) && this.is_workspace_tiled(win.workspace_id());
+            if (suppress_hint) {
+                win.suppress_border_until_initial_tile();
             }
 
+            this.waiting_for_first_frame.set(win, null);
+            const finish = () => {
+                if (!this.finish_first_frame_wait(win) || !win.actor_exists()) return;
+                this.reconcile_window_tiling(win, pointer, true);
+                if (suppress_hint && !this.auto_tiler?.attached.contains(win.entity)) win.mark_border_settling();
+            };
+
+            // Connect from window-created, while Mutter has yet to draw the frame.
+            this.connect_window_once(win, actor, 'first-frame', () => {
+                this.register_fn(finish);
+            });
+
+            // Some XWayland clients become mapped without delivering first-frame.
+            const schedule_fallback = () => {
+                if (this.waiting_for_first_frame.get(win) !== null) return;
+                const timeout = GLib.timeout_add(GLib.PRIORITY_LOW, 400, () => {
+                    this.waiting_for_first_frame.set(win, null);
+                    const frame = window.get_frame_rect();
+                    if (actor.mapped && frame.width > 0 && frame.height > 0) this.register_fn(finish);
+                    return GLib.SOURCE_REMOVE;
+                });
+                this.waiting_for_first_frame.set(win, timeout);
+            };
+            if (actor.mapped) schedule_fallback();
+            else this.connect_window_once(win, actor, 'notify::mapped', schedule_fallback);
             return;
         }
 
@@ -2405,11 +2466,56 @@ export class Ext extends Ecs.System<ExtEvent> {
             window_type === Meta.WindowType.MENU;
 
         if (isPopupLike) {
-            const focused = this.focus_window();
-            if (focused) {
-                focused.restack(undefined, true);
+            this.register_fn(() => this.focus_window()?.restack(undefined, true));
+        }
+    }
+
+    private finish_first_frame_wait(win: Window.ShellWindow): boolean {
+        const timeout = this.waiting_for_first_frame.get(win);
+        if (timeout === undefined) return false;
+        this.waiting_for_first_frame.delete(win);
+        if (timeout !== null) utils.source_remove(timeout);
+        return true;
+    }
+
+    on_window_tilability_changed(win: Window.ShellWindow) {
+        this.register_fn(() => this.reconcile_window_tiling(win));
+    }
+
+    private reconcile_window_tiling(win: Window.ShellWindow, pointer?: [Rectangle, number], new_window = false) {
+        const tiler = this.auto_tiler;
+        if (!tiler || !win.actor_exists() || this.waiting_for_first_frame.has(win)) return;
+
+        const tileable = win.is_tilable(this) && this.is_workspace_tiled(win.workspace_id());
+        if (!tileable) this.geometry_rejected.delete(win);
+        const fork = tiler.get_parent_fork(win.entity);
+        if (fork) {
+            const too_large = !win.meta.is_fullscreen() && !win.is_maximized() &&
+                !tiler.window_fits_monitor(this, win, fork.monitor);
+            if (!tileable || too_large) {
+                if (tileable) this.geometry_rejected.add(win);
+                this.movements.remove(win.entity);
+                this.cancel_tile_check(win);
+                tiler.detach_window(this, win.entity);
+            }
+            return;
+        }
+        if (!tileable || this.geometry_rejected.has(win) || win.meta.minimized ||
+            win.meta.is_fullscreen() || (!new_window && win.is_maximized())) return;
+
+        // Recover the previous tile when workspace focus was cleared during window creation.
+        if (new_window && !this.previously_focused(win)) {
+            const previous = this.workspace_active.get(win.workspace_id());
+            const candidate = previous ? this.windows.get(previous) : null;
+            if (candidate && candidate !== win && candidate.is_tilable(this) &&
+                tiler.attached.contains(candidate.entity) && candidate.meta.get_monitor() === win.meta.get_monitor()) {
+                this.prev_focused[0] = this.prev_focused[1];
+                this.prev_focused[1] = candidate.entity;
             }
         }
+
+        tiler.auto_tile(this, win, this.init, pointer);
+        if (tiler.attached.contains(win.entity)) win.mark_border_settling();
     }
 
     private _on_workspaces_reordered() {
@@ -2442,23 +2548,22 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Handle workspace change events */
     on_workspace_changed(win: Window.ShellWindow) {
-        if (this.auto_tiler && !this.contains_tag(win.entity, Tags.Floating)) {
-            const id = this.workspace_id(win);
-            const prev_id = this.monitors.get(win.entity);
-            if (!prev_id || id[0] != prev_id[0] || id[1] != prev_id[1]) {
-                win.ignore_detach = true;
-                this.monitors.insert(win.entity, id);
-                if (win.is_tilable(this)) {
-                    this.auto_tiler.detach_window(this, win.entity);
-                    this.auto_tiler.attach_to_workspace(this, win, id);
-                }
-            }
+        const id = this.workspace_id(win);
+        const previous = this.monitors.get(win.entity);
+        if (previous?.[0] === id[0] && previous[1] === id[1]) return;
 
-            if (win.meta.minimized) {
-                this.size_signals_block(win);
-                win.meta.unminimize();
-                this.size_signals_unblock(win);
-            }
+        this.monitors.insert(win.entity, id);
+        win.known_workspace = id[1];
+        delete win.was_attached_to;
+
+        if (!this.auto_tiler || this.contains_tag(win.entity, Tags.Floating)) return;
+        if (this.auto_tiler.attached.contains(win.entity)) {
+            win.ignore_detach = true;
+            this.auto_tiler.detach_window(this, win.entity);
+        }
+        if (!win.meta.minimized && !win.meta.is_fullscreen() && !win.is_maximized() &&
+            win.is_tilable(this) && this.is_workspace_tiled(id[1])) {
+            this.auto_tiler.attach_to_workspace(this, win, id);
         }
     }
 
@@ -2711,7 +2816,16 @@ export class Ext extends Ecs.System<ExtEvent> {
                         _hide_skip_taskbar_windows();
                     }
                     break;
-
+                case 'disabled-workspaces': {
+                    const previous = this.disabled_workspaces;
+                    this.load_disabled_workspaces();
+                    if (previous.size !== this.disabled_workspaces.size ||
+                        [...previous].some(workspace => !this.disabled_workspaces.has(workspace))) {
+                        this.tiling_config_reapply();
+                        indicator?.update_workspace_tiling_state();
+                    }
+                    break;
+                }
             }
         });
 
@@ -2841,8 +2955,8 @@ export class Ext extends Ecs.System<ExtEvent> {
             return false;
         });
 
-        this.connect(display as any, 'window_created', (_, window: Meta.Window) => {
-            this.register({ tag: 3, window });
+        this.connect(display as any, 'window-created', (_, window: Meta.Window) => {
+            this.on_window_create(window);
         });
 
         // Non-grabbing popups are not raised above the hint; re-stack after ordering.
@@ -2904,18 +3018,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // Post-init
 
+        this.tab_list(Meta.TabList.NORMAL, null);
+
         if (this._first_startup) {
-            const startup_windows = this.tab_list(Meta.TabList.NORMAL, null);
-            startup_windows.sort((a, b) => {
-                const ra = a.meta.get_frame_rect();
-                const rb = b.meta.get_frame_rect();
-                return ra.x - rb.x || ra.y - rb.y;
-            });
-
-            for (const window of startup_windows) {
-                this.register({ tag: 3, window: window.meta });
-            }
-
             this.register_fn(() => {
                 this._first_startup = false;
                 this.init = false;
@@ -3012,18 +3117,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /// If the auto-tilable status of a window has changed, detach or attach the window.
     tiling_config_reapply() {
-        if (this.auto_tiler) {
-            const at = this.auto_tiler;
-            for (const [entity, window] of this.windows.iter()) {
-                const attachment = at.attached.get(entity);
-                if (window.is_tilable(this)) {
-                    if (!attachment) {
-                        at.auto_tile(this, window, this.init);
-                    }
-                } else if (attachment) {
-                    at.detach_window(this, entity);
-                }
-            }
+        if (!this.auto_tiler) return;
+        for (const window of this.windows.values()) {
+            this.reconcile_window_tiling(window);
         }
     }
 
@@ -3039,12 +3135,19 @@ export class Ext extends Ecs.System<ExtEvent> {
     // Equivalent to extension disable() but keeps the Indicator alive.
     ext_soft_disable() {
         if (this._ext_soft_disabled) return;
+        this._resume_auto_tiling = this.auto_tiler !== null || this._timeouts['first_startup_tile'] != null;
         this._ext_soft_disabled = true;
+        this.unset_grab_op();
+        this.exit_modes();
+        this.stop_skipping_startup_overview();
+        this.restore_edge_tiling();
+        this.executor.stop();
+        this._batch_moving = false;
 
         // 1. Stop auto-tiling
         if (this.auto_tiler) {
-            this.settings.set_edge_tiling(true);
             this.auto_tiler.destroy(this);
+            this.unregister_storage(this.auto_tiler.attached);
             this.auto_tiler = null;
         }
 
@@ -3054,8 +3157,6 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.teardown_window(entity);
             this.delete_entity(entity);
         }
-
-        // 3. Clear all ECS storages to ensure a fresh state on enable
 
         // 4. Disable all keybindings
         this.keybindings.disable(this.keybindings.global)
@@ -3067,6 +3168,9 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // 6. Remove GNOME Shell injections
         this.injections_remove();
+        _hide_skip_taskbar_windows();
+        enable_window_attention_handler();
+        scheduler.destroy();
 
         // 7. Clear pending timers/sources
         for (const key of Object.keys(this._timeouts)) {
@@ -3076,16 +3180,15 @@ export class Ext extends Ecs.System<ExtEvent> {
                 this._timeouts[key] = null;
             }
         }
-        for (const src of this._schedule_idle_sources) {
-            utils.source_remove(src);
-        }
-        this._schedule_idle_sources.clear();
         for (const [, src] of this.size_requests) {
             utils.source_remove(src);
         }
         this.size_requests.clear();
 
         // 8. Disable other handlers
+        this.workspace_animation_handler?.disable();
+        this.workspace_animation_handler = null;
+        this.window_animation_handler.disable();
         if (this.theme_consistency_handler) {
             this.theme_consistency_handler.disable();
             this.theme_consistency_handler = null;
@@ -3135,6 +3238,9 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
 
         this.prev_focused = [null, null];
+        this._bordered_entity = null;
+        this._osk_paused_entity = null;
+        this.exception_selecting = false;
         this.workspace_active.clear();
     }
 
@@ -3142,9 +3248,13 @@ export class Ext extends Ecs.System<ExtEvent> {
     ext_soft_enable() {
         if (!this._ext_soft_disabled) return;
         this._ext_soft_disabled = false;
+        this.load_settings();
+        this.load_disabled_workspaces();
 
         // 1. Re-attach GNOME Shell injections
         this.injections_add();
+        if (this.settings.show_skiptaskbar()) _show_skip_taskbar_windows(this);
+        disable_window_attention_handler();
 
         // 2. Re-attach all signals
         this.signals_attach();
@@ -3163,14 +3273,13 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.overview_layout_manager.enable();
         }
 
-        // 4. Restore auto-tiling if user had it enabled
-        if (this.settings.tile_by_default()) {
+        this.toggle_workspace_animation(this.settings.workspace_animation_style() as AnimationStyle, false);
+        this.window_animation_handler.enable();
+
+        if (this._resume_auto_tiling) {
             this.auto_tile_on(false); // false = do not re-save setting
-        } else {
-            this.settings.set_edge_tiling(true);
-            if (this.settings.active_hint()) {
-                this.show_border_on_focused();
-            }
+        } else if (this.settings.active_hint()) {
+            this.show_border_on_focused();
         }
 
         // 5. Restore theme consistency if user had it enabled
@@ -3217,8 +3326,19 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
     }
 
+    private restore_edge_tiling() {
+        const previous = this._edge_tiling_before_override;
+        if (previous === undefined) return;
+        this._edge_tiling_before_override = undefined;
+
+        const mutter = this.settings.mutter;
+        if (!mutter || mutter.get_boolean('edge-tiling')) return;
+        if (previous === null) mutter.reset('edge-tiling');
+        else mutter.set_value('edge-tiling', previous);
+    }
+
     auto_tile_off(save_setting: boolean = true) {
-        this.settings.set_edge_tiling(true);
+        this.restore_edge_tiling();
         this.hide_all_borders();
 
         if (this.auto_tiler) {
@@ -3348,7 +3468,13 @@ export class Ext extends Ecs.System<ExtEvent> {
         // Do not auto-tile if the extension is soft-disabled
         if (this._ext_soft_disabled) return;
 
-        this.settings.set_edge_tiling(false);
+        const mutter = this.settings.mutter;
+        if (mutter?.get_boolean('edge-tiling')) {
+            if (this._edge_tiling_before_override === undefined) {
+                this._edge_tiling_before_override = mutter.get_user_value('edge-tiling');
+            }
+            this.settings.set_edge_tiling(false);
+        }
         this.hide_all_borders();
 
         if (indicator) {
@@ -3395,6 +3521,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             const monitor = window.meta.get_monitor();
             const workspace = window.workspace_id();
+            if (!tiler.window_fits_monitor(this, window, monitor)) continue;
             const key = `${monitor},${workspace}`;
 
             const group = groups.get(key);
@@ -3438,21 +3565,6 @@ export class Ext extends Ecs.System<ExtEvent> {
         });
     }
 
-    /** Calls a function once windows are no longer queued for movement. */
-    schedule_idle(func: () => boolean): boolean {
-        if (!this.movements.is_empty()) {
-            const src = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-                if (!this.movements.is_empty()) return true;
-                this._schedule_idle_sources.delete(src);
-                return func();
-            });
-            this._schedule_idle_sources.add(src);
-        } else {
-            func();
-        }
-        return false;
-    }
-
     should_ignore_workspace(monitor: number): boolean {
         return this.settings.workspaces_only_on_primary() && monitor !== display.get_primary_monitor();
     }
@@ -3466,7 +3578,10 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         if (this.grab_op !== null) {
             const window = this.windows.get(this.grab_op.entity);
-            if (window) this.size_signals_unblock(window);
+            if (window) {
+                window.grab = false;
+                this.size_signals_unblock(window);
+            }
             this.grab_op = null;
         }
 
@@ -3723,7 +3838,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /// Fetches the window entity which is associated with the metacity window metadata.
     window_entity(meta: Meta.Window | null): Entity | null {
-        if (!meta) return null;
+        if (!meta || this._destroyed || this._ext_soft_disabled) return null;
 
         if (Lib.is_desktop_window(meta)) return null;
 
@@ -3752,9 +3867,10 @@ export class Ext extends Ecs.System<ExtEvent> {
                 return null;
             }
 
-            // Only permit normal, dialog, and modal dialogs
-            const window_type = (meta as any).get_window_type();
-            if (window_type !== 0 && window_type !== 3 && window_type !== 4) {
+            const window_type = meta.get_window_type();
+            if (window_type !== Meta.WindowType.NORMAL && window_type !== Meta.WindowType.DIALOG &&
+                window_type !== Meta.WindowType.MODAL_DIALOG && window_type !== Meta.WindowType.SPLASHSCREEN &&
+                window_type !== Meta.WindowType.UTILITY) {
                 return null;
             }
 
@@ -3767,58 +3883,8 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             this.windows.insert(entity, win);
             this.monitors.insert(entity, [win.meta.get_monitor(), win.workspace_id()]);
-
-            const grab_focus = () => {
-                this.schedule_idle(() => {
-                    // Wait for Mutter's 'restacked' signal to avoid a stack_position race on new windows.
-                    const restack_id = display.connect('restacked', () => {
-                        display.disconnect(restack_id);
-
-                        this.windows.with(entity, (window) => {
-                            if (window.meta.minimized) return;
-                            window.meta.raise();
-                            window.activate(false);
-                        });
-                    });
-
-                    return false;
-                });
-            };
-
-            if (this.auto_tiler && !win.meta.minimized && win.is_tilable(this) && this.is_workspace_tiled(win.workspace_id())) {
-                // Hide the active hint until the first tile pass — prevents it flashing at the centered pre-tile rect.
-                win.suppress_border_until_initial_tile();
-
-                const pointer = !this.init && this.settings.new_window_placement() === 'pointer'
-                    ? this.cursor_status()
-                    : undefined;
-                const id = actor.connect('first-frame', () => {
-                    // Recover prev_focused from workspace_active if empty before tiling.
-                    if (this.auto_tiler && !this.previously_focused(win)) {
-                        const ws_id = win.workspace_id();
-                        const entity = this.workspace_active.get(ws_id);
-                        if (entity && !Ecs.entity_eq(entity, win.entity)) {
-                            const candidate = this.windows.get(entity);
-                            if (
-                                candidate &&
-                                candidate.is_tilable(this) &&
-                                this.auto_tiler.attached.contains(entity) &&
-                                candidate.meta.get_monitor() === win.meta.get_monitor()
-                            ) {
-                                this.prev_focused[0] = this.prev_focused[1];
-                                this.prev_focused[1] = entity;
-                            }
-                        }
-                    }
-                    this.auto_tiler?.auto_tile(this, win, this.init, pointer);
-                    // Suppress the border until Mutter commits the post-tile frame rect — prevents it drawing at the old/wrong position.
-                    win.mark_border_settling();
-                    grab_focus();
-                    actor.disconnect(id);
-                });
-            } else {
-                grab_focus();
-            }
+            this.connect_window_once(win, actor, 'destroy', () => this.on_destroy(win.entity));
+            this.connect_window(win);
         }
         return entity;
     }
@@ -3992,8 +4058,11 @@ export default class OTilingExtension extends Extension {
         }
 
         delete globalThis.oTilingExtension;
-        layoutManager.removeChrome(ext!.overlay as any);
-        ext!.destroy();
+        if (ext) {
+            layoutManager.removeChrome(ext.overlay as any);
+            ext.destroy();
+            ext.overlay.destroy();
+        }
         _hide_skip_taskbar_windows();
         ext = null;
 

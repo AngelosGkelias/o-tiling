@@ -250,7 +250,13 @@ export class ShellWindow {
                     this.workspace_changed();
                 }),
                 this.meta.connect('notify::wm-class', () => {
-                    this.wm_class_changed();
+                    this.ext.on_window_tilability_changed(this);
+                }),
+                this.meta.connect('notify::title', () => {
+                    this.ext.on_window_tilability_changed(this);
+                }),
+                this.meta.connect('notify::window-type', () => {
+                    this.ext.on_window_tilability_changed(this);
                 }),
                 this.meta.connect('raised', () => {
                     this.window_raised();
@@ -440,20 +446,20 @@ export class ShellWindow {
         return false;
     }
 
-    move(ext: Ext, rect: Rectangle, on_complete?: () => void) {
+    move(ext: Ext, rect: Rectangle, on_complete?: () => void, tiled = false) {
         if (!this.same_workspace() && this.is_maximized()) {
             return;
         }
 
         this.hide_border();
 
+        const target = rect.clone();
         const max_width = ext.settings.max_window_width();
-        if (max_width > 0 && rect.width > max_width) {
-            rect.x += (rect.width - max_width) / 2;
-            rect.width = max_width;
+        if (max_width > 0 && target.width > max_width) {
+            target.x += (target.width - max_width) / 2;
+            target.width = max_width;
         }
 
-        const clone = Rect.Rectangle.from_meta(rect);
         const meta = this.meta;
         const actor = meta.get_compositor_private() as any;
 
@@ -464,7 +470,7 @@ export class ShellWindow {
             (actor as any).remove_transition('translation-x');
             (actor as any).remove_transition('translation-y');
 
-            ext.movements.insert(this.entity, clone);
+            ext.movements.insert(this.entity, { rect: target, tile: tiled ? rect.clone() : undefined });
 
             ext.register({ tag: 2, window: this, kind: { tag: 1 } });
             if (on_complete) ext.register_fn(on_complete);
@@ -565,6 +571,7 @@ export class ShellWindow {
                 if (ACTIVE_HINT_SHOW_ID !== null) GLib.source_remove(ACTIVE_HINT_SHOW_ID);
                 ACTIVE_HINT_SHOW_ID = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
                     ACTIVE_HINT_SHOW_ID = null;
+                    if (this.border !== border) return GLib.SOURCE_REMOVE;
                     if (permitted()) {
                         this.update_border_layout();
                         border.show();
@@ -866,15 +873,6 @@ export class ShellWindow {
                     : `background-color: rgba(0, 0, 0, 0.01); border-radius: ${total_radius}px;`;
 
                 this.tint.update(tint_style);
-            }
-        }
-    }
-
-    private wm_class_changed() {
-        if (this.is_tilable(this.ext)) {
-            this.ext.connect_window(this);
-            if (!this.meta.minimized) {
-                this.ext.auto_tiler?.auto_tile(this.ext, this);
             }
         }
     }
