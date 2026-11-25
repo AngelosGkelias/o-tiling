@@ -39,9 +39,9 @@ async function removeCssBlock(path: string): Promise<void> {
  */
 export async function restoreGtkDefaults(): Promise<void> {
     try {
-        const home = GLib.get_home_dir();
-        await removeCssBlock(`${home}/.config/gtk-4.0/gtk.css`);
-        await removeCssBlock(`${home}/.config/gtk-3.0/gtk.css`);
+        const config = GLib.get_user_config_dir();
+        await removeCssBlock(`${config}/gtk-4.0/gtk.css`);
+        await removeCssBlock(`${config}/gtk-3.0/gtk.css`);
         log.info('ThemeConsistency: GTK css block removed — theme restored to default');
     } catch (e) {
         log.warn('Could not restore GTK default theme: ' + e);
@@ -60,8 +60,9 @@ export async function applyThemeConsistency(style: 'rounded' | 'sharp' = 'rounde
     const gtkCss = getGtkCss(style);
 
     try {
-        const gtk4Dir = GLib.get_home_dir() + '/.config/gtk-4.0';
-        const gtk3Dir = GLib.get_home_dir() + '/.config/gtk-3.0';
+        const config = GLib.get_user_config_dir();
+        const gtk4Dir = config + '/gtk-4.0';
+        const gtk3Dir = config + '/gtk-3.0';
 
         GLib.mkdir_with_parents(gtk4Dir, 0o755);
         GLib.mkdir_with_parents(gtk3Dir, 0o755);

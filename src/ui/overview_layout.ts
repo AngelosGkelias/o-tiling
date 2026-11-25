@@ -23,6 +23,12 @@ export class OverviewLayoutManager {
             if (!WorkspaceLayout) return;
 
             const proto = WorkspaceLayout.prototype as any;
+            if (typeof proto._updateWindowPositions !== 'function') {
+                log.debug('OverviewLayoutManager: WorkspaceLayout._updateWindowPositions is unavailable; skipping');
+                return;
+            }
+            if (this._origUpdateWindowPositions) return;
+
             this._origUpdateWindowPositions = proto._updateWindowPositions;
 
             const self = this;

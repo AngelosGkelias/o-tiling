@@ -125,7 +125,13 @@ export class WindowAnimationManager {
         wm._mapWindow = function (shellwm2: any, actor: any) {
             // Suppress during workspace-switch gesture (GNOME 48: _workspaceAnimation.gestureActive).
             const workspaceSwitching = !!(wm._workspaceAnimation?.gestureActive);
-            if (manager._style === 'default' || workspaceSwitching)
+            if (manager._style === 'default' || workspaceSwitching || manager._reduceMotion())
+                return manager._origMapWindow!.call(this, shellwm2, actor);
+
+            // Non-normal windows (including attached dialogs) stay with Shell,
+            // which also owns their dialog-dimming bookkeeping. Doing that work
+            // here as well would stack a second dim effect on the parent.
+            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
                 return manager._origMapWindow!.call(this, shellwm2, actor);
 
             actor._windowType = actor.meta_window.get_window_type();
@@ -139,21 +145,15 @@ export class WindowAnimationManager {
                 }
                 actor._windowType = type;
             }, actor);
-            actor.meta_window.connect('unmanaged', (window: any) => {
+            actor.meta_window.connectObject('unmanaged', (window: any) => {
                 const parent = window.get_transient_for();
                 if (parent) manager._checkDimming(parent);
-            });
-
-            if (actor.meta_window.is_attached_dialog())
-                manager._checkDimming(actor.get_meta_window().get_transient_for());
+            }, actor);
 
             if (!manager._shouldAnimate(actor)) {
                 shellwm2.completed_map(actor);
                 return;
             }
-
-            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
-                return manager._origMapWindow!.call(this, shellwm2, actor);
 
             const { duration, mode, initProps } = manager._getMapParams();
             actor.set_pivot_point(0.5, 0.5);
@@ -174,22 +174,27 @@ export class WindowAnimationManager {
 
         wm._destroyWindow = function (shellwm2: any, actor: any) {
             const workspaceSwitching = !!(wm._workspaceAnimation?.gestureActive);
-            if (manager._style === 'default' || workspaceSwitching)
+            if (manager._style === 'default' || workspaceSwitching || manager._reduceMotion())
                 return manager._origDestroyWindow!.call(this, shellwm2, actor);
+
+            // As with _mapWindow, leave non-normal windows (and their dialog
+            // dimming state) entirely to Shell's own handler. Only clean up a
+            // dimmer we applied ourselves if the window's type changed after
+            // we mapped it as NORMAL.
+            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL) {
+                const parent = actor.meta_window.get_transient_for();
+                if (parent && manager._dimmedWindows.has(parent))
+                    manager._checkDimming(parent, actor.meta_window);
+                return manager._origDestroyWindow!.call(this, shellwm2, actor);
+            }
 
             const window = actor.meta_window;
             window.disconnectObject(actor);
-
-            if (window.is_attached_dialog())
-                manager._checkDimming(window.get_transient_for(), window);
 
             if (!manager._shouldAnimate(actor)) {
                 shellwm2.completed_destroy(actor);
                 return;
             }
-
-            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
-                return manager._origDestroyWindow!.call(this, shellwm2, actor);
 
             const { duration, mode, targetProps } = manager._getDestroyParams();
             actor.set_pivot_point(0.5, 0.5);
@@ -205,16 +210,16 @@ export class WindowAnimationManager {
 
         wm._minimizeWindow = function (shellwm2: any, actor: any) {
             const workspaceSwitching = !!(wm._workspaceAnimation?.gestureActive);
-            if (manager._style === 'default' || workspaceSwitching)
+            if (manager._style === 'default' || workspaceSwitching || manager._reduceMotion())
+                return manager._origMinimizeWindow!.call(this, shellwm2, actor);
+
+            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
                 return manager._origMinimizeWindow!.call(this, shellwm2, actor);
 
             if (!manager._shouldAnimate(actor)) {
                 shellwm2.completed_minimize(actor);
                 return;
             }
-
-            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
-                return manager._origMinimizeWindow!.call(this, shellwm2, actor);
 
             const { duration, mode, targetProps } = manager._getDestroyParams();
             actor.set_pivot_point(0.5, 0.5);
@@ -230,16 +235,16 @@ export class WindowAnimationManager {
 
         wm._unminimizeWindow = function (shellwm2: any, actor: any) {
             const workspaceSwitching = !!(wm._workspaceAnimation?.gestureActive);
-            if (manager._style === 'default' || workspaceSwitching)
+            if (manager._style === 'default' || workspaceSwitching || manager._reduceMotion())
+                return manager._origUnminimizeWindow!.call(this, shellwm2, actor);
+
+            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
                 return manager._origUnminimizeWindow!.call(this, shellwm2, actor);
 
             if (!manager._shouldAnimate(actor)) {
                 shellwm2.completed_unminimize(actor);
                 return;
             }
-
-            if (manager._effectiveWindowType(actor) !== Meta.WindowType.NORMAL)
-                return manager._origUnminimizeWindow!.call(this, shellwm2, actor);
 
             const { duration, mode, initProps } = manager._getMapParams();
             actor.set_pivot_point(0.5, 0.5);
@@ -262,6 +267,15 @@ export class WindowAnimationManager {
     disable(): void {
         const wm = Main.wm as any;
 
+        // Complete effects we still own so Mutter is not left waiting, and so
+        // the actors keep their final transform after the extension is gone.
+        const shellwm = wm._shellwm;
+        if (shellwm) {
+            for (const actor of Array.from(this._animating.keys()))
+                this._finishEffect(shellwm, actor);
+        }
+        this._animating.clear();
+
         if (this._origMapWindow) {
             wm._mapWindow = this._origMapWindow;
             this._origMapWindow = null;
@@ -283,7 +297,6 @@ export class WindowAnimationManager {
             wm._shellwm.disconnect(this._killEffectsId);
             this._killEffectsId = 0;
         }
-        this._animating.clear();
 
         for (const dimmer of this._dimmers.values()) dimmer.destroy();
         this._dimmers.clear();
@@ -292,12 +305,22 @@ export class WindowAnimationManager {
 
     // Public completion contract for Meta.Plugin/Shell.WM effects: whichever
     // hook started the effect, tell the compositor via shellwm.completed_*
-    // once, then stop tracking the actor.
+    // once, then stop tracking the actor. Mirrors Shell's *_WindowDone
+    // handlers, which restore the actor transform before completing; a
+    // forced 'kill-window-effects' otherwise leaves it half-scaled/faded.
     private _finishEffect(shellwm: any, actor: any): void {
         const kind = this._animating.get(actor);
         if (!kind) return;
         this._animating.delete(actor);
         actor.remove_all_transitions();
+
+        if (kind !== 'destroy') {
+            actor.opacity = 255;
+            actor.set_pivot_point(0, 0);
+            actor.set_scale(1, 1);
+            actor.translation_x = 0;
+            actor.translation_y = 0;
+        }
 
         switch (kind) {
             case 'map': shellwm.completed_map(actor); break;
@@ -307,12 +330,24 @@ export class WindowAnimationManager {
         }
     }
 
+    // St.ReducedMotion is only exposed on GNOME Shell 51+, where Shell's own
+    // window effects degrade to opacity-only transitions. Hand those windows
+    // back to Shell instead of playing our slide/scale effects.
+    private _reduceMotion(): boolean {
+        const reducedMotion = (St as any).ReducedMotion;
+        if (!reducedMotion) return false;
+        return (St.Settings.get() as any).reduced_motion === reducedMotion.REDUCE;
+    }
+
     // Public-API equivalent of wm's private _shouldAnimateActor: respect the
-    // system animation toggle, skip while the overview is showing, and only
-    // animate the window types we actually theme.
+    // system animation toggle, skip while the overview is showing, honor
+    // Shell's skipNextEffect() request, and only animate textured windows of
+    // the types we actually theme.
     private _shouldAnimate(actor: any): boolean {
+        if ((Main.wm as any)?._skippedActors?.delete(actor)) return false;
         if (!St.Settings.get().enable_animations) return false;
         if (Main.overview.visible) return false;
+        if (!actor.get_texture()) return false;
         return ANIMATABLE_TYPES.includes(actor.meta_window.get_window_type());
     }
 

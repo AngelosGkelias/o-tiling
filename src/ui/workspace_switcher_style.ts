@@ -70,6 +70,12 @@ function buildCss(accentColor: string): string {
             background-color: rgba(255, 255, 255, 0.05);
         }
 
+        /* Shell marks the active workspace with this indicator actor, not
+           with :selected/:focus on the thumbnail itself. */
+        .workspace-thumbnail-indicator {
+            border-color: ${activeColor} !important;
+        }
+
         .workspace-thumbnail:hover {
             border-color: rgba(255, 255, 255, 0.25) !important;
             background-color: rgba(255, 255, 255, 0.06);
