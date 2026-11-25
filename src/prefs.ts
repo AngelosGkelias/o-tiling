@@ -6,6 +6,7 @@ import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/
 
 import * as log from './utils/log.js';
 import { applyThemeConsistency, restoreGtkDefaults } from './ui/theme_consistency/apply.js';
+import { reset_extension_settings } from './system/settings.js';
 
 export default class OTilingPreferences extends ExtensionPreferences {
     async fillPreferencesWindow(window: Adw.PreferencesWindow) {
@@ -107,6 +108,13 @@ export default class OTilingPreferences extends ExtensionPreferences {
         });
         appearanceGroup.add(themesConsistencyRow);
 
+        const syncThemesConsistencyRow = () => {
+            const style = settings.get_string('theme-consistency-style');
+            const selected = style === 'rounded' ? 1 : style === 'sharp' ? 2 : 0;
+            if (themesConsistencyRow.selected !== selected) themesConsistencyRow.set_selected(selected);
+        };
+        syncThemesConsistencyRow();
+
         // Bind the combo row index to our enum setting
         themesConsistencyRow.connect('notify::selected', async () => {
             const selected = themesConsistencyRow.selected;
@@ -120,12 +128,10 @@ export default class OTilingPreferences extends ExtensionPreferences {
                 await restoreGtkDefaults();
             }
         });
-
-        // Set initial value
-        const currentStyle = settings.get_string('theme-consistency-style');
-        themesConsistencyRow.selected = currentStyle === 'rounded' ? 1 : currentStyle === 'sharp' ? 2 : 0;
+        settings.connect('changed::theme-consistency-style', syncThemesConsistencyRow);
 
         // Ensure GTK consistency is applied if active
+        const currentStyle = settings.get_string('theme-consistency-style');
         if (currentStyle !== 'default') {
             await applyThemeConsistency(currentStyle as 'rounded' | 'sharp');
         }
@@ -176,10 +182,15 @@ export default class OTilingPreferences extends ExtensionPreferences {
         });
         overviewGroup.add(winAnimRow);
         const winAnimValues: string[] = ['default', 'hyprland', 'glide'];
-        winAnimRow.set_selected(Math.max(0, winAnimValues.indexOf(settings.get_string('window-animation-style'))));
+        const syncWinAnimRow = () => {
+            const idx = Math.max(0, winAnimValues.indexOf(settings.get_string('window-animation-style')));
+            if (winAnimRow.selected !== idx) winAnimRow.set_selected(idx);
+        };
+        syncWinAnimRow();
         winAnimRow.connect('notify::selected', () => {
             settings.set_string('window-animation-style', winAnimValues[winAnimRow.selected] ?? 'default');
         });
+        settings.connect('changed::window-animation-style', syncWinAnimRow);
 
         // Top Bar Workspace Indicator Group
         const wsIndicatorGroup = new Adw.PreferencesGroup({
@@ -470,16 +481,16 @@ export default class OTilingPreferences extends ExtensionPreferences {
         auraOverlayGroup.add(overlayEnabled);
         settings.bind('active-hint-overlay-enabled', overlayEnabled as any, 'active', Gio.SettingsBindFlags.DEFAULT);
 
-        // <2> Opacity slider (Scale 0-60%)
+        // <2> Opacity slider (Scale 5-60%)
         const overlayOpacityRow = new Adw.ActionRow({
             title: _('Overlay Opacity (%)'),
-            subtitle: _('How opaque the tint overlay appears (0 = invisible, 60 = strongest; capped so window content stays visible)'),
+            subtitle: _('How opaque the tint overlay appears (5 = faintest, 60 = strongest; capped so window content stays visible)'),
         });
         auraOverlayGroup.add(overlayOpacityRow);
 
         const overlayOpacity = new Gtk.Scale({
             orientation: Gtk.Orientation.HORIZONTAL,
-            adjustment: new Gtk.Adjustment({ lower: 0, upper: 60, step_increment: 1, page_increment: 10 }),
+            adjustment: new Gtk.Adjustment({ lower: 5, upper: 60, step_increment: 1, page_increment: 10 }),
             hexpand: true,
             valign: Gtk.Align.CENTER,
             draw_value: true,
@@ -519,31 +530,35 @@ export default class OTilingPreferences extends ExtensionPreferences {
         auraOverlayGroup.add(overlayOnlyActive);
 
         // ── Wire up color row state ─────────────────────────────────────────
-        const currentOverlayVal = settings.get_string('active-hint-overlay-color-rgba');
-        const overlayIsCustom = currentOverlayVal !== 'auto';
-        useCustomColor.active = overlayIsCustom;
-
-        // Initialise button: show custom value if set, otherwise show accent color
-        try {
-            const initialOverlayColor = new Gdk.RGBA();
-            // Fall back to hint-color-rgba which already resolves 'auto' → accent
-            const colorStringToParse = overlayIsCustom
-                ? currentOverlayVal
-                : settings.get_string('hint-color-rgba');
-            if (initialOverlayColor.parse(colorStringToParse)) {
-                overlayColorButton.rgba = initialOverlayColor;
-            }
-        } catch (e) {
-            log.warn('Could not set initial overlay color: ' + e);
-        }
-
         // Color button is only actionable when custom mode is on
         const syncColorButtonSensitivity = () => {
             overlayColorButton.sensitive = useCustomColor.active;
         };
 
+        let syncingOverlayColor = false;
+        const syncOverlayColorRow = () => {
+            const value = settings.get_string('active-hint-overlay-color-rgba');
+            const custom = value !== 'auto';
+
+            syncingOverlayColor = true;
+            useCustomColor.active = custom;
+            syncingOverlayColor = false;
+            syncColorButtonSensitivity();
+
+            try {
+                const rgba = new Gdk.RGBA();
+                const preview = custom ? value : settings.get_string('hint-color-rgba');
+                if (rgba.parse(preview)) overlayColorButton.rgba = rgba;
+            } catch (e) {
+                log.warn('Could not set overlay color: ' + e);
+            }
+        };
+        syncOverlayColorRow();
+
         useCustomColor.connect('notify::active', () => {
             syncColorButtonSensitivity();
+            if (syncingOverlayColor) return;
+
             if (useCustomColor.active) {
                 settings.set_string('active-hint-overlay-color-rgba', overlayColorButton.rgba.to_string());
             } else {
@@ -552,10 +567,11 @@ export default class OTilingPreferences extends ExtensionPreferences {
         });
 
         overlayColorButton.connect('notify::rgba', () => {
-            if (useCustomColor.active) {
+            if (!syncingOverlayColor && useCustomColor.active) {
                 settings.set_string('active-hint-overlay-color-rgba', overlayColorButton.rgba.to_string());
             }
         });
+        settings.connect('changed::active-hint-overlay-color-rgba', syncOverlayColorRow);
 
         // ── Wire up only-active toggle ────────────────────────────────────── The schema key is "all-windows" (true = all), so we invert for the UI.
         const currentAllWindows = settings.get_boolean('active-hint-overlay-all-windows');
@@ -748,14 +764,7 @@ export default class OTilingPreferences extends ExtensionPreferences {
         resetRow.add_suffix(resetButton);
 
         resetButton.connect('clicked', () => {
-            const keys = settings.list_keys();
-            keys.forEach(key => settings.reset(key));
-
-            // Manual overrides from original indicator logic
-            settings.set_uint('gap-inner', 4);
-            settings.set_uint('gap-outer', 4);
-            settings.set_uint('active-hint-border-radius', 10);
-            settings.set_uint('active-hint-border-width', 4);
+            reset_extension_settings(settings);
         });
     }
 
@@ -765,15 +774,31 @@ export default class OTilingPreferences extends ExtensionPreferences {
         });
         group.add(row);
 
-        // Get initial value
-        const initialValue = settings.get_strv(key);
-        row.text = initialValue.join(', ');
-
-        // Update settings when text changes
-        row.connect('notify::text', () => {
-            const text = row.text;
+        const parse_shortcuts = (text: string): string[] | null => {
             const values = text.split(',').map(s => s.trim()).filter(s => s.length > 0);
-            settings.set_strv(key, values);
+            return values.every(value => Gtk.accelerator_parse(value)[0]) ? values : null;
+        };
+        const same_values = (left: string[], right: string[]) =>
+            left.length === right.length && left.every((value, index) => value === right[index]);
+
+        const sync = () => {
+            const text = settings.get_strv(key).join(', ');
+            if (row.text !== text) row.text = text;
+        };
+
+        row.text = settings.get_strv(key).join(', ');
+        row.connect('notify::text', () => {
+            const values = parse_shortcuts(row.text);
+            if (!values) {
+                row.add_css_class('error');
+                row.tooltip_text = _('Use GNOME shortcut syntax, for example <Super>h, separated by commas');
+                return;
+            }
+
+            row.remove_css_class('error');
+            row.tooltip_text = null;
+            if (!same_values(values, settings.get_strv(key))) settings.set_strv(key, values);
         });
+        settings.connect('changed::' + key, sync);
     }
 }

@@ -1,14 +1,17 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import {
+    DEFAULT_FLOAT_RULES,
+    SKIPTASKBAR_EXCEPTIONS,
+    type FloatRule,
+    type WindowRule,
+} from '../system/config.js';
+
+export { DEFAULT_FLOAT_RULES, SKIPTASKBAR_EXCEPTIONS };
+export type { FloatRule, WindowRule };
 
 const CONF_DIR: string = GLib.get_user_config_dir() + '/o-tiling';
 export let CONF_FILE: string = CONF_DIR + '/config.json';
-
-export interface FloatRule {
-    class?: string;
-    title?: string;
-    disabled?: boolean;
-}
 
 interface Ok<T> {
     tag: 0;
@@ -22,68 +25,6 @@ interface Error {
 
 type Result<T> = Ok<T> | Error;
 
-export const DEFAULT_FLOAT_RULES: Array<FloatRule> = [
-    { class: 'Authy Desktop' },
-    { class: 'Com.github.amezin.ddterm' },
-    { class: 'Com.github.donadigo.eddy' },
-    { class: 'Conky' },
-    { title: 'Discord Updater' },
-    { class: 'Enpass', title: 'Enpass Assistant' },
-    { class: 'com.o_tiling.floating_exceptions' },
-    { class: 'Gjs', title: 'Settings' },
-    { class: 'Gnome-initial-setup' },
-    { class: 'Gnome-terminal', title: 'Preferences – General' },
-    { class: 'Guake' },
-    { class: 'Io.elementary.sideload' },
-    { title: 'JavaEmbeddedFrame' },
-    { class: 'KotatogramDesktop', title: 'Media viewer' },
-    { class: 'Mozilla VPN' },
-    { class: 'update-manager', title: 'Software Updater' },
-    { class: 'Solaar' },
-    { class: 'Steam', title: '^((?!Steam).)*$' },
-    { class: 'Steam', title: '^.*(Guard|Login).*' },
-    { class: 'TelegramDesktop', title: 'Media viewer' },
-    { class: 'Zotero', title: 'Quick Format Citation' },
-    { class: 'firefox', title: '^(?!.*Mozilla Firefox).*$' },
-    // Gecko forks inherit Firefox's PIP behavior (title != normal window title), Chromium always titles it "Picture in picture"
-    { class: '^zen', title: '^(?!.*Zen Browser).*$' },
-    { class: 'librewolf', title: '^(?!.*LibreWolf).*$' },
-    { class: 'Brave-browser', title: 'Picture.in.picture' },
-    { class: 'Microsoft-edge', title: 'Picture.in.picture' },
-    { class: 'Google-chrome', title: 'Picture.in.picture' },
-    { class: 'Chromium', title: 'Picture.in.picture' },
-    { class: 'Vivaldi-stable', title: 'Picture.in.picture' },
-    { class: 'gnome-screenshot' },
-    { class: 'ibus-.*' },
-    { class: 'jetbrains-toolbox' },
-    { class: 'jetbrains-webstorm', title: 'Customize WebStorm' },
-    { class: 'jetbrains-webstorm', title: 'License Activation' },
-    { class: 'jetbrains-webstorm', title: 'Welcome to WebStorm' },
-    { class: 'krunner' },
-    { class: 'pritunl' },
-    { class: 're.sonny.Junction' },
-    { class: 'system76-driver' },
-    { class: 'tilda' },
-    { class: 'zoom' },
-    { class: '^.*action=join.*$' },
-    { class: 'gjs' },
-    { class: 'io.github.bugaevc.wl-clipboard' },
-];
-
-export interface WindowRule {
-    class?: string;
-    title?: string;
-    disabled?: boolean;
-}
-
-export const SKIPTASKBAR_EXCEPTIONS: Array<WindowRule> = [
-    { class: 'Conky' },
-    { class: 'gjs' },
-    { class: 'Guake' },
-    { class: 'Com.github.amezin.ddterm' },
-    { class: 'plank' },
-];
-
 export class Config {
     float: Array<FloatRule> = [];
     skiptaskbarhidden: Array<WindowRule> = [];
@@ -94,7 +35,7 @@ export class Config {
             if (r.class === wmclass && r.title === undefined) return;
         }
 
-        this.float.push({ class: wmclass });
+        this.float.push({ class: wmclass, literal: true });
         this.sync_to_disk();
     }
 
@@ -103,7 +44,7 @@ export class Config {
             if (r.class === wmclass && r.title === title) return;
         }
 
-        this.float.push({ class: wmclass, title });
+        this.float.push({ class: wmclass, title, literal: true });
         this.sync_to_disk();
     }
 
@@ -156,9 +97,13 @@ export class Config {
         const conf = Config.from_config();
 
         if (conf.tag === 0) {
-            let c = conf.value;
-            this.float = c.float;
-            this.log_on_focus = c.log_on_focus;
+            const c = conf.value;
+            this.float = Array.isArray(c.float)
+                ? c.float.filter(rule => rule && typeof rule === 'object'
+                    && (rule.class === undefined || typeof rule.class === 'string')
+                    && (rule.title === undefined || typeof rule.title === 'string'))
+                : [];
+            this.log_on_focus = c.log_on_focus === true;
         } else {
             console.error(`error loading conf: ${conf.why}`);
         }
@@ -179,52 +124,31 @@ export class Config {
     }
 
     toggle_system_exception(wmclass: string | undefined, wmtitle: string | undefined, disabled: boolean) {
+        const matches = (value: FloatRule) => value.class === wmclass && value.title === wmtitle;
+
         if (disabled) {
-            for (const value of DEFAULT_FLOAT_RULES) {
-                if (value.class === wmclass && value.title === wmtitle) {
-                    this.float.push({ ...value, disabled: true });
-                    this.sync_to_disk();
-                    return;
-                }
+            const rule = DEFAULT_FLOAT_RULES.find(matches);
+            if (rule && !this.float.some(value => value.disabled && matches(value))) {
+                this.float.push({ ...rule, disabled: true });
             }
+        } else {
+            this.float = this.float.filter(value => !(value.disabled && matches(value)));
         }
-
-        let index = 0;
-        let found = false;
-        for (const value of this.float) {
-            if (value.class === wmclass && value.title === wmtitle) {
-                found = true;
-                break;
-            }
-            index += 1;
-        }
-
-        if (found) swap_remove(this.float, index);
 
         this.sync_to_disk();
     }
 
     remove_user_exception(wmclass: string | undefined, wmtitle: string | undefined) {
-        let index = 0;
-        let found = new Array();
-        for (const value of this.float.values()) {
-            if (value.class === wmclass && value.title === wmtitle) {
-                found.push(index);
-            }
+        const before = this.float.length;
+        this.float = this.float.filter(value => !(value.class === wmclass && value.title === wmtitle));
 
-            index += 1;
-        }
-
-        if (found.length !== 0) {
-            for (const idx of found) swap_remove(this.float, idx);
-
-            this.sync_to_disk();
-        }
+        if (this.float.length !== before) this.sync_to_disk();
     }
 
     static from_json(json: string): Config {
         try {
-            return JSON.parse(json);
+            const parsed = JSON.parse(json);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : new Config();
         } catch (error) {
             console.error(`floating_exceptions/config: failed to parse config JSON: ${error}`);
             return new Config();
@@ -249,9 +173,10 @@ export class Config {
                 }
 
                 const example = new Config();
-                example.float.push({ class: 'o-tiling-example', title: 'o-tiling-example' });
 
-                conf.create(Gio.FileCreateFlags.NONE, null).write_all(JSON.stringify(example, undefined, 2), null);
+                const stream = conf.create(Gio.FileCreateFlags.NONE, null);
+                stream.write_all(JSON.stringify(example, undefined, 2), null);
+                stream.close(null);
             }
 
             return { tag: 0, value: conf };
@@ -280,14 +205,17 @@ export class Config {
 
             file.value.replace_contents(data, null, false, Gio.FileCreateFlags.NONE, null);
 
-            return { tag: 0, value: file.value };
+            return { tag: 0, value: null };
         } catch (why) {
             return { tag: 1, why: `failed to write to config: ${why}` };
         }
     }
 
     sync_to_disk() {
-        Config.write(this.to_json());
+        const result = Config.write(this.to_json());
+        if (result.tag === 1) {
+            console.error(`floating_exceptions/config: failed to save config: ${result.why}`);
+        }
     }
 }
 
@@ -296,9 +224,4 @@ function set_to_json(_key: string, value: any) {
         return [...value];
     }
     return value;
-}
-
-function swap_remove<T>(array: Array<T>, index: number): T | undefined {
-    array[index] = array[array.length - 1];
-    return array.pop();
 }

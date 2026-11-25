@@ -116,6 +116,13 @@ const PANEL_TRANSPARENCY_OPACITY = 'panel-transparency-opacity';
 const PANEL_TOP_GAP = 'panel-top-gap';
 
 
+export function reset_extension_settings(settings: Gio.Settings) {
+    for (const key of settings.list_keys()) {
+        // Resetting this would drop the data needed to give GNOME its shortcuts back.
+        if (key === CLEARED_SYSTEM_BINDINGS) continue;
+        settings.reset(key);
+    }
+}
 
 
 export class ExtensionSettings {
@@ -606,7 +613,6 @@ export class ExtensionSettings {
 
 
     reset_all() {
-        const keys = this.ext.list_keys();
-        keys.forEach((key) => this.ext.reset(key));
+        reset_extension_settings(this.ext);
     }
 }

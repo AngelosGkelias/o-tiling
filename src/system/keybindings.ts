@@ -53,7 +53,7 @@ function normalize_accelerator(accelerator: string): string | null {
 
     if (!rest) return null;
 
-    const key = rest.length === 1 ? rest.toLowerCase() : rest;
+    const key = rest.toLowerCase();
 
     modifiers.sort();
     return `${modifiers.join('')}${key}`;
@@ -78,6 +78,7 @@ export class Keybindings {
 
     private cleared_system_bindings: Map<string, ClearedBinding[]> = new Map();
     private system_settings: Map<string, Gio.Settings> = new Map();
+    private watchers: Map<string, number> = new Map();
 
     private get_system_settings(schema_id: string): Gio.Settings | null {
         let settings = this.system_settings.get(schema_id);
@@ -284,6 +285,15 @@ export class Keybindings {
                 keybindings[name],
             );
 
+            // Prefs edits apply to the WM binding directly; re-run conflict handling so the
+            // new accelerator is taken over and the previous system binding is given back.
+            const watcher = this.ext.settings.ext.connect(`changed::${name}`, () => {
+                if (!this.active.has(name)) return;
+
+                this.restore_conflicts(name);
+                this.resolve_conflicts(name, this.ext.settings.ext.get_strv(name));
+            });
+            this.watchers.set(name, watcher);
             this.active.add(name);
         }
 
@@ -293,6 +303,12 @@ export class Keybindings {
     disable(keybindings: object) {
         for (const name in keybindings) {
             if (!this.active.has(name)) continue;
+
+            const watcher = this.watchers.get(name);
+            if (watcher !== undefined) {
+                this.ext.settings.ext.disconnect(watcher);
+                this.watchers.delete(name);
+            }
 
             wm.removeKeybinding(name);
             this.restore_conflicts(name);

@@ -10,7 +10,7 @@ export class AddExceptionDialog {
     constructor(cancel: () => void, this_app: () => void, current_window: () => void, on_close: () => void) {
         this.dialog = new ModalDialog.ModalDialog({
             styleClass: 'modal-dialog o-tiling-modal',
-            destroyOnClose: false,
+            destroyOnClose: true,
             shellReactive: true,
             shouldFadeIn: true,
             shouldFadeOut: true,
@@ -71,15 +71,10 @@ export class AddExceptionDialog {
     }
 
     close() {
-        this.dialog.close((global as any).get_current_time());
-    }
-
-    show() {
-        this.dialog.show();
+        this.dialog.close();
     }
 
     open() {
-        this.dialog.open((global as any).get_current_time(), false);
-        this.show();
+        this.dialog.open();
     }
 }
