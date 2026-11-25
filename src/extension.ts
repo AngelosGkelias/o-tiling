@@ -870,8 +870,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     connect_window(win: Window.ShellWindow) {
         if (this.size_signals.contains(win.entity)) return;
 
-        const size_event = () => {
-            if (Window.clutter_focus_is_shell_panel()) return;
+        const size_event = (ignore_panel_guard = false) => {
+            if (!ignore_panel_guard && Window.clutter_focus_is_shell_panel()) return;
 
             if (this.size_requests.has(win.meta)) return;
 
@@ -898,7 +898,9 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.connect_size_signal(win, 'notify::resizeable', () => {
                 if (win.meta.resizeable) this.geometry_rejected.delete(win);
                 this.on_window_tilability_changed(win);
-                size_event();
+                // Client size limits change without pointer input; the panel hover
+                // guard would drop the only reflow that can honor them.
+                size_event(true);
             }),
 
             this.connect_size_signal(win, 'notify::minimized', () => {
