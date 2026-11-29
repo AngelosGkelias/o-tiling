@@ -133,6 +133,8 @@ export class Forest extends Ecs.World {
 
             if (ext.tiler.window) {
                 if (Ecs.entity_eq(ext.tiler.window, entity)) {
+                    ext.tiler.requested.push(r.rect);
+
                     on_complete = () => {
                         ext.set_overlay(window.rect());
 
@@ -1021,6 +1023,8 @@ function move_window(ext: Ext, window: ShellWindow, rect: Rectangle, on_complete
         }
         return;
     }
+
+    if (window.rect().eq(rect)) return;
 
     ext.size_signals_block(window);
     window.move(ext, rect, () => {

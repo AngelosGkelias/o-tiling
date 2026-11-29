@@ -722,7 +722,11 @@ export class Ext extends Ecs.System<ExtEvent> {
 
                     case WindowEvent.Size:
                         if (this.tiler.window !== null && Ecs.entity_eq(win.entity, this.tiler.window)) {
-                            this.tiler.exit(this);
+                            const rect = win.rect();
+                            const landed = this.tiler.requested.findIndex(r => r.eq(rect));
+
+                            if (landed < 0) this.tiler.exit(this);
+                            else this.tiler.requested.splice(0, landed);
                         }
 
                         if (
@@ -1440,6 +1444,8 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Triggered when a window has been focused */
     on_focused(win: Window.ShellWindow) {
+        if (this.tiler.window !== null && !Ecs.entity_eq(win.entity, this.tiler.window)) this.tiler.exit(this);
+
         this.workspace_active.set(this.active_workspace(), win.entity);
         scheduler.setForeground(win.meta);
 
