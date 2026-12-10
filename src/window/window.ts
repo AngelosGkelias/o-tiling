@@ -35,6 +35,11 @@ const WM_TITLE_BLACKLIST: Array<string> = [
 /** Max settle retries while waiting for Mutter to reflect the tiled rect. */
 const BORDER_SETTLE_MAX_TRIES = 8;
 
+const POPUP_MAX_WIDTH = 800;
+const POPUP_MAX_HEIGHT = 700;
+const POPUP_MAX_WIDTH_RATIO = 0.5;
+const POPUP_MAX_HEIGHT_RATIO = 0.7;
+
 enum RESTACK_STATE {
     RAISED,
     WORKSPACE_CHANGED,
@@ -428,10 +433,50 @@ export class ShellWindow {
             return ext.contains_tag(this.entity, Tags.ForceTile);
         }
 
+        if (this.meta.window_type !== Meta.WindowType.NORMAL || this.is_transient()) {
+            return false;
+        }
+
+        if (this.is_small_non_resizable(ext)) {
+            return ext.contains_tag(this.entity, Tags.ForceTile);
+        }
+
+        return true;
+    }
+
+    is_small_non_resizable(ext: Ext): boolean {
+        if (this.is_maximized() || this.meta.is_fullscreen()) return false;
+
+        const monitor = this.meta.get_monitor();
+        if (monitor < 0) return false;
+        const work_area = ext.monitor_work_area(monitor);
+        if (work_area.width <= 0 || work_area.height <= 0) return false;
+
+        let width = 0;
+        let height = 0;
+        if (typeof this.meta.get_max_size === 'function') {
+            const [limited, max_w, max_h] = this.meta.get_max_size();
+            if (limited && max_w > 0 && max_h > 0 && max_w <= work_area.width && max_h <= work_area.height) {
+                const max_frame = this.meta.client_rect_to_frame_rect(new Mtk.Rectangle({
+                    x: 0, y: 0, width: max_w, height: max_h,
+                }));
+                width = max_frame.width;
+                height = max_frame.height;
+            }
+        }
+
+        if (width === 0 || height === 0) {
+            if (this.meta.resizeable) return false;
+            const frame = this.rect();
+            width = frame.width;
+            height = frame.height;
+        }
+
+        if (width <= 0 || height <= 0) return false;
+
         return (
-            this.meta.window_type == Meta.WindowType.NORMAL &&
-            !this.is_transient() &&
-            wm_class !== null
+            width <= Math.min(POPUP_MAX_WIDTH, work_area.width * POPUP_MAX_WIDTH_RATIO) &&
+            height <= Math.min(POPUP_MAX_HEIGHT, work_area.height * POPUP_MAX_HEIGHT_RATIO)
         );
     }
 

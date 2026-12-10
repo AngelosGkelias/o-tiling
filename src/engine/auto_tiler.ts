@@ -564,9 +564,9 @@ export class AutoTiler {
 
         const wm_class = focused.meta.get_wm_class();
         const wm_title = focused.meta.get_title();
-        let float_except = false;
+        let float_except = focused.is_small_non_resizable(ext);
 
-        if (wm_class != null && wm_title != null) {
+        if (!float_except && wm_class != null && wm_title != null) {
             float_except = ext.conf.window_shall_float(wm_class, wm_title);
         }
 
