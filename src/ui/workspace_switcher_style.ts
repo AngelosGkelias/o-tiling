@@ -99,9 +99,6 @@ export class WorkspaceSwitcherStyle {
     private _file: Gio.File | null = null;
     private _accentColor: string;
     private _origMaxThumbnailScale: number | null = null;
-    private _origMinThumbnailScale: number | null = null;
-
-    private _origUpdateMaxThumbnailScale: any = null;
 
 
     constructor(
@@ -223,14 +220,14 @@ export class WorkspaceSwitcherStyle {
         return scale;
     }
 
-    /** Applies the percentage-based scale to ThumbnailsBox. Patches the instance's _updateMaxThumbnailScale to ensure it's sticky. */
+    /** Applies the percentage-based scale to ThumbnailsBox. */
     private _applyThumbnailScale(): void {
         if (!isGnome50()) return;
         try {
             const thumbnailsBox = this._getThumbnailsBox();
             if (!thumbnailsBox) return;
 
-            // 1. Center the thumbnails strip horizontally
+            // Center the thumbnails strip horizontally
             thumbnailsBox.set_x_expand(false);
             thumbnailsBox.set_x_align(Clutter.ActorAlign.CENTER);
 
@@ -240,42 +237,13 @@ export class WorkspaceSwitcherStyle {
                 parent.set_x_align(Clutter.ActorAlign.FILL);
             }
 
-            // 2. Patch the update method so Shell can't override our scale
-            if (!this._origUpdateMaxThumbnailScale && typeof thumbnailsBox._updateMaxThumbnailScale === 'function') {
-                log.debug('WorkspaceSwitcherStyle: patching ThumbnailsBox._updateMaxThumbnailScale');
-                this._origUpdateMaxThumbnailScale = thumbnailsBox._updateMaxThumbnailScale;
-
-                const self = this;
-                thumbnailsBox._updateMaxThumbnailScale = function (this: any, ...args: any[]) {
-                    // Call original to let Shell do its thing (calculating its own internal _maxThumbnailScale)
-                    self._origUpdateMaxThumbnailScale.apply(this, args);
-
-                    // Then override with our preferred scale
-                    const scale = self._getPreferredScale();
-                    this._maxThumbnailScale = scale;
-                    this._minThumbnailScale = scale;
-
-                    log.debug(`WorkspaceSwitcherStyle: enforced thumbnail scale ${scale}`);
-
-                    // Ensure alignment is also enforced during updates
-                    this.set_x_expand(false);
-                    this.set_x_align(Clutter.ActorAlign.CENTER);
-
-                    this.queue_relayout();
-                };
-            }
-
             // Initial force update
             const scale = this._getPreferredScale();
             if (this._origMaxThumbnailScale === null) {
                 this._origMaxThumbnailScale = thumbnailsBox._maxThumbnailScale ?? null;
             }
-            if (this._origMinThumbnailScale === null) {
-                this._origMinThumbnailScale = thumbnailsBox._minThumbnailScale ?? null;
-            }
 
             thumbnailsBox._maxThumbnailScale = scale;
-            thumbnailsBox._minThumbnailScale = scale;
 
             thumbnailsBox.queue_relayout();
             thumbnailsBox.get_parent().queue_relayout();
@@ -291,15 +259,8 @@ export class WorkspaceSwitcherStyle {
         const thumbnailsBox = this._getThumbnailsBox();
         if (thumbnailsBox) {
             try {
-                if (this._origUpdateMaxThumbnailScale) {
-                    thumbnailsBox._updateMaxThumbnailScale = this._origUpdateMaxThumbnailScale;
-                    this._origUpdateMaxThumbnailScale = null;
-                }
-
                 if (this._origMaxThumbnailScale !== null)
                     thumbnailsBox._maxThumbnailScale = this._origMaxThumbnailScale;
-                if (this._origMinThumbnailScale !== null)
-                    thumbnailsBox._minThumbnailScale = this._origMinThumbnailScale;
 
                 // Restore alignment
                 thumbnailsBox.set_x_expand(true);
@@ -311,7 +272,6 @@ export class WorkspaceSwitcherStyle {
             }
         }
         this._origMaxThumbnailScale = null;
-        this._origMinThumbnailScale = null;
     }
 
     private _getWorkspacesDisplay(): any {
