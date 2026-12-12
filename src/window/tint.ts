@@ -14,6 +14,7 @@ export class Tint {
         this.actor = new St.Bin({
             style_class: 'o-tiling-tint-bg',
             reactive: false,
+            visible: false,
             x_expand: true,
             y_expand: true,
         });
@@ -24,6 +25,15 @@ export class Tint {
         if (style !== this.last_style) {
             this.last_style = style;
             this.actor.set_style(style);
+        }
+        if (!this.actor.visible) {
+            this.actor.show();
+        }
+    }
+
+    hide() {
+        if (this.actor.visible) {
+            this.actor.hide();
         }
     }
 }

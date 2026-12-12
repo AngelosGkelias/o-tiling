@@ -13,6 +13,7 @@ export interface Executor<T> {
 export class GLibExecutor<T> implements Executor<T> {
     #event_loop: SignalID | null = null;
     #events: Array<T> = [];
+    #head: number = 0;
     #used_laters: boolean = false;
 
     /** Creates an idle_add signal that exists only for as long as there are events to process.
@@ -22,13 +23,15 @@ export class GLibExecutor<T> implements Executor<T> {
      * - Events are handled within batches, yielding between each new set of events.
      */
     wake<S extends Ecs.System<T>>(system: S, event: T): void {
-        this.#events.unshift(event);
+        this.#events.push(event);
 
         if (this.#event_loop) return;
 
         const action = (): boolean => {
-            const event = this.#events.pop();
-            if (event) {
+            // Drain the currently queued batch in one redraw frame so sibling window moves commit together.
+            const end = Math.min(this.#events.length, this.#head + 64);
+            while (this.#head < end && this.#event_loop !== null) {
+                const event = this.#events[this.#head++];
                 try {
                     system.run(event);
                 } catch (e) {
@@ -37,9 +40,20 @@ export class GLibExecutor<T> implements Executor<T> {
                 }
             }
 
-            if (this.#events.length === 0) {
+            if (this.#event_loop === null) {
+                return GLib.SOURCE_REMOVE;
+            }
+
+            if (this.#head >= this.#events.length) {
+                this.#events.length = 0;
+                this.#head = 0;
                 this.#event_loop = null;
                 return GLib.SOURCE_REMOVE;
+            }
+
+            if (this.#head >= 64) {
+                this.#events = this.#events.slice(this.#head);
+                this.#head = 0;
             }
 
             return GLib.SOURCE_CONTINUE;
@@ -65,7 +79,8 @@ export class GLibExecutor<T> implements Executor<T> {
             }
             this.#event_loop = null;
         }
-        this.#events = [];
+        this.#events.length = 0;
+        this.#head = 0;
     }
 }
 
@@ -124,17 +139,19 @@ export class OnceExecutor<X, T extends Iterable<X>> {
 
 export class ChannelExecutor<X> {
     #channel: Array<X> = [];
+    #head: number = 0;
 
     #signal: null | number = null;
     #apply: ((value: X) => boolean) | null = null;
     #delay = 0;
 
     clear() {
-        this.#channel.splice(0);
+        this.#channel.length = 0;
+        this.#head = 0;
     }
 
     get length(): number {
-        return this.#channel.length;
+        return this.#channel.length - this.#head;
     }
 
     send(v: X) {
@@ -144,16 +161,27 @@ export class ChannelExecutor<X> {
 
         const source = GLib.timeout_source_new(this.#delay);
         source.set_callback(() => {
-            const event = this.#channel.shift();
-            if (event !== undefined) {
+            if (this.#head < this.#channel.length) {
+                const event = this.#channel[this.#head++];
                 try {
-                    if (apply(event)) return GLib.SOURCE_CONTINUE;
+                    const keep = apply(event);
+                    if (keep && this.#head < this.#channel.length) {
+                        if (this.#head >= 32) {
+                            this.#channel = this.#channel.slice(this.#head);
+                            this.#head = 0;
+                        }
+                        return GLib.SOURCE_CONTINUE;
+                    }
                 } catch (e) {
                     log.error(`o-tiling: unhandled exception while processing input: ${e}`);
-                    return GLib.SOURCE_CONTINUE;
+                    if (this.#head < this.#channel.length) return GLib.SOURCE_CONTINUE;
                 }
             }
 
+            if (this.#head >= this.#channel.length) {
+                this.#channel.length = 0;
+                this.#head = 0;
+            }
             if (this.#signal === id) this.#signal = null;
             return GLib.SOURCE_REMOVE;
         });

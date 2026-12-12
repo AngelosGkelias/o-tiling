@@ -54,7 +54,22 @@ export function reconstruct_workspace(
 
     // Plan the whole tree before touching the forest, so an unsplittable layout
     // cannot leave orphan forks or half-attached windows behind.
-    const plan = plan_subtree(ext, windows, area);
+    const rects = new Map<ShellWindow, { x: number; y: number; width: number; height: number; right: number; bottom: number; cx: number; cy: number }>();
+    for (const w of windows) {
+        const r = w.meta.get_frame_rect();
+        rects.set(w, {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            right: r.x + r.width,
+            bottom: r.y + r.height,
+            cx: r.x + r.width / 2,
+            cy: r.y + r.height / 2,
+        });
+    }
+    const failed = new Set<string>();
+    const plan = plan_subtree(ext, windows, area, rects, failed);
 
     if (!plan) {
         log.warn(
@@ -106,45 +121,67 @@ function populate_stack_tabs(
     tiler.update_stack(ext, inner);
 }
 
-function plan_subtree(ext: Ext, windows: ShellWindow[], area: Rectangle): Subtree | null {
-    if (windows.length === 0) return null;
+type CachedRect = { x: number; y: number; width: number; height: number; right: number; bottom: number; cx: number; cy: number };
 
-    if (windows.length === 1) {
+function subset_key(windows: ShellWindow[]): string {
+    return windows.map(w => w.entity[0]).sort((a, b) => a - b).join(',');
+}
+
+function plan_subtree(
+    ext: Ext,
+    windows: ShellWindow[],
+    area: Rectangle,
+    rects: Map<ShellWindow, CachedRect>,
+    failed: Set<string>,
+): Subtree | null {
+    const n = windows.length;
+    if (n === 0) return null;
+
+    if (n === 1) {
         return { kind: 'window', window: windows[0] };
     }
 
+    const key = subset_key(windows);
+    if (failed.has(key)) return null;
+
     const tolerance = 5 * ext.dpi;
-    const first_rect = windows[0].rect();
-    const is_stacked = windows.every(w => {
-        const r = w.rect();
-        return (
-            Math.abs(r.x - first_rect.x) <= tolerance &&
-            Math.abs(r.y - first_rect.y) <= tolerance &&
-            Math.abs(r.width - first_rect.width) <= tolerance &&
-            Math.abs(r.height - first_rect.height) <= tolerance
-        );
-    });
+    const first_rect = rects.get(windows[0])!;
+    let is_stacked = true;
+    for (let i = 1; i < n; i++) {
+        const r = rects.get(windows[i])!;
+        if (
+            Math.abs(r.x - first_rect.x) > tolerance ||
+            Math.abs(r.y - first_rect.y) > tolerance ||
+            Math.abs(r.width - first_rect.width) > tolerance ||
+            Math.abs(r.height - first_rect.height) > tolerance
+        ) {
+            is_stacked = false;
+            break;
+        }
+    }
 
     if (is_stacked) {
         return { kind: 'stack', windows };
     }
 
-    // Try a horizontal split (left/right groups)
-    const sorted_x = [...windows].sort((a, b) => {
-        const ra = a.meta.get_frame_rect();
-        const rb = b.meta.get_frame_rect();
-        return ra.x + ra.width / 2 - (rb.x + rb.width / 2);
-    });
+    // Try a horizontal split (left/right groups) using O(N) prefix-max / suffix-min arrays.
+    const sorted_x = [...windows].sort((a, b) => rects.get(a)!.cx - rects.get(b)!.cx);
+    const prefix_max_right = new Array<number>(n);
+    const suffix_min_left = new Array<number>(n);
+    prefix_max_right[0] = rects.get(sorted_x[0])!.right;
+    for (let i = 1; i < n; i++) {
+        const r = rects.get(sorted_x[i])!.right;
+        prefix_max_right[i] = r > prefix_max_right[i - 1] ? r : prefix_max_right[i - 1];
+    }
+    suffix_min_left[n - 1] = rects.get(sorted_x[n - 1])!.x;
+    for (let i = n - 2; i >= 0; i--) {
+        const l = rects.get(sorted_x[i])!.x;
+        suffix_min_left[i] = l < suffix_min_left[i + 1] ? l : suffix_min_left[i + 1];
+    }
 
-    for (let i = 0; i < sorted_x.length - 1; i++) {
-        const left_group = sorted_x.slice(0, i + 1);
-        const right_group = sorted_x.slice(i + 1);
-
-        const max_right = Math.max(...left_group.map(w => {
-            const r = w.meta.get_frame_rect();
-            return r.x + r.width;
-        }));
-        const min_left = Math.min(...right_group.map(w => w.meta.get_frame_rect().x));
+    for (let i = 0; i < n - 1; i++) {
+        const max_right = prefix_max_right[i];
+        const min_left = suffix_min_left[i + 1];
 
         if (max_right <= min_left + tolerance) {
             const split = (max_right + min_left) / 2;
@@ -152,36 +189,37 @@ function plan_subtree(ext: Ext, windows: ShellWindow[], area: Rectangle): Subtre
 
             const area_left = area.clone();
             area_left.width = split - area.x;
+            const left = plan_subtree(ext, sorted_x.slice(0, i + 1), area_left, rects, failed);
+            if (!left) continue;
 
             const area_right = area.clone();
             area_right.x = split;
             area_right.width = area.x + area.width - split;
-
-            const left = plan_subtree(ext, left_group, area_left);
-            const right = plan_subtree(ext, right_group, area_right);
-
-            if (left && right) {
+            const right = plan_subtree(ext, sorted_x.slice(i + 1), area_right, rects, failed);
+            if (right) {
                 return { kind: 'split', orientation: lib.Orientation.HORIZONTAL, area, split, left, right };
             }
         }
     }
 
-    // Try a vertical split (top/bottom groups)
-    const sorted_y = [...windows].sort((a, b) => {
-        const ra = a.meta.get_frame_rect();
-        const rb = b.meta.get_frame_rect();
-        return ra.y + ra.height / 2 - (rb.y + rb.height / 2);
-    });
+    // Try a vertical split (top/bottom groups) using O(N) prefix-max / suffix-min arrays.
+    const sorted_y = [...windows].sort((a, b) => rects.get(a)!.cy - rects.get(b)!.cy);
+    const prefix_max_bottom = new Array<number>(n);
+    const suffix_min_top = new Array<number>(n);
+    prefix_max_bottom[0] = rects.get(sorted_y[0])!.bottom;
+    for (let i = 1; i < n; i++) {
+        const b = rects.get(sorted_y[i])!.bottom;
+        prefix_max_bottom[i] = b > prefix_max_bottom[i - 1] ? b : prefix_max_bottom[i - 1];
+    }
+    suffix_min_top[n - 1] = rects.get(sorted_y[n - 1])!.y;
+    for (let i = n - 2; i >= 0; i--) {
+        const t = rects.get(sorted_y[i])!.y;
+        suffix_min_top[i] = t < suffix_min_top[i + 1] ? t : suffix_min_top[i + 1];
+    }
 
-    for (let i = 0; i < sorted_y.length - 1; i++) {
-        const top_group = sorted_y.slice(0, i + 1);
-        const bottom_group = sorted_y.slice(i + 1);
-
-        const max_bottom = Math.max(...top_group.map(w => {
-            const r = w.meta.get_frame_rect();
-            return r.y + r.height;
-        }));
-        const min_top = Math.min(...bottom_group.map(w => w.meta.get_frame_rect().y));
+    for (let i = 0; i < n - 1; i++) {
+        const max_bottom = prefix_max_bottom[i];
+        const min_top = suffix_min_top[i + 1];
 
         if (max_bottom <= min_top + tolerance) {
             const split = (max_bottom + min_top) / 2;
@@ -189,20 +227,20 @@ function plan_subtree(ext: Ext, windows: ShellWindow[], area: Rectangle): Subtre
 
             const area_top = area.clone();
             area_top.height = split - area.y;
+            const top = plan_subtree(ext, sorted_y.slice(0, i + 1), area_top, rects, failed);
+            if (!top) continue;
 
             const area_bottom = area.clone();
             area_bottom.y = split;
             area_bottom.height = area.y + area.height - split;
-
-            const top = plan_subtree(ext, top_group, area_top);
-            const bottom = plan_subtree(ext, bottom_group, area_bottom);
-
-            if (top && bottom) {
+            const bottom = plan_subtree(ext, sorted_y.slice(i + 1), area_bottom, rects, failed);
+            if (bottom) {
                 return { kind: 'split', orientation: lib.Orientation.VERTICAL, area, split, left: top, right: bottom };
             }
         }
     }
 
+    failed.add(key);
     return null;
 }
 

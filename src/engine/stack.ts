@@ -165,7 +165,11 @@ export class Stack {
 
     private rect: Rectangular = { width: 0, height: 0, x: 0, y: 0 };
 
+    private _last_tab_rect: [number, number, number, number] | null = null;
+
     private restacker: SignalID = (global as any).display.connect('restacked', () => this.restack());
+
+    private hint_color_signal: SignalID;
 
     private tabs_destroy: SignalID;
 
@@ -183,10 +187,23 @@ export class Stack {
         this.reposition();
 
         this.tabs_destroy = this.widgets.tabs.connect('destroy', () => this.recreate_widgets());
+        this.hint_color_signal = this.ext.settings.ext.connect('changed::hint-color-rgba', () => {
+            if (!this.widgets || this.is_disposed()) return;
+            this.update_tab_styles();
+        });
+    }
+
+    /** Returns true if the current tab buttons already match `entities` in exact order. */
+    matches_entities(entities: Array<Entity>): boolean {
+        if (this.tabs.length !== entities.length) return false;
+        for (let i = 0; i < entities.length; i++) {
+            if (!Ecs.entity_eq(this.tabs[i].entity, entities[i])) return false;
+        }
+        return true;
     }
 
     /** Adds a new window to the stack */
-    add(window: ShellWindow) {
+    add(window: ShellWindow, defer_style: boolean = false) {
         if (!this.widgets || this.is_disposed()) return;
 
         const entity = window.entity;
@@ -198,10 +215,8 @@ export class Stack {
         const tab: Tab = { active, entity, signals: [], button: id, button_signal: null };
         const comp = this.tabs.length;
         this.tabs.push(tab);
-        this.bind_hint_events(tab);
-        for (const t of this.tabs) this.change_tab_color(t);
-        if (this.active_id !== -1 && this.tabs[this.active_id]) {
-            this.change_tab_color(this.tabs[this.active_id]);
+        if (!defer_style) {
+            this.change_tab_color(tab);
         }
         this.watch_signals(comp, id, window);
         this.widgets.tabs.add_child(button);
@@ -237,10 +252,11 @@ export class Stack {
 
         if (this.widgets) this.widgets.tabs.visible = permitted;
 
-        this.reset_visibility(permitted);
-
         const win = this.ext.windows.get(entity);
-        if (!win) return;
+        if (!win) {
+            this.reset_visibility(permitted);
+            return;
+        }
 
         if (!Ecs.entity_eq(entity, this.active)) {
             this.prev_active = this.active;
@@ -249,62 +265,80 @@ export class Stack {
 
         this.active_connect(win.meta, entity);
 
-        let id = 0;
+        const settings = this.ext.settings;
+        const color_value = settings.hint_color_rgba();
+        const active_style_color = `${color_value}; color: ${utils.is_dark(color_value) ? 'white' : 'black'}`;
+        const radius = Math.min(
+            Math.max(0, settings.active_hint_border_radius() - 4),
+            Math.trunc(this.tabs_height / 2),
+        );
+        const count = this.tabs.length;
 
-        for (const [idx, component] of this.tabs.entries()) {
-            let name;
-
-            this.window_exec(id, component.entity, (window) => {
+        for (let idx = 0; idx < count; idx++) {
+            const component = this.tabs[idx];
+            this.window_exec(idx, component.entity, (window) => {
                 const actor = window.meta.get_compositor_private() as any;
+                const is_active = Ecs.entity_eq(entity, component.entity);
 
-                if (Ecs.entity_eq(entity, component.entity)) {
-                    this.active_id = id;
+                if (is_active) {
+                    this.active_id = idx;
                     component.active = true;
-                    name = ACTIVE_TAB;
-                    if (actor) (actor as any).show();
+                    if (actor) {
+                        if (permitted) actor.show();
+                        else actor.hide();
+                    }
                 } else {
                     component.active = false;
-                    name = INACTIVE_TAB;
-                    if (actor) (actor as any).hide();
+                    if (actor) actor.hide();
                 }
 
                 const button = this.buttons.get(component.button);
                 if (button) {
-                    button.set_style_class_name(name);
-                    let tab_color = '';
-                    if (component.active) {
-                        let settings = this.ext.settings;
-                        let color_value = settings.hint_color_rgba();
-                        tab_color = `${color_value}; color: ${utils.is_dark(color_value) ? 'white' : 'black'}`;
-                    } else {
-                        tab_color = `${INACTIVE_TAB_STYLE}`;
+                    const cls = is_active ? ACTIVE_TAB : INACTIVE_TAB;
+                    if ((button as any)._ot_class !== cls) {
+                        (button as any)._ot_class = cls;
+                        button.set_style_class_name(cls);
                     }
-
-                    const tab_border_radius = this.get_tab_border_radius(idx);
-                    button.set_style(`background: ${tab_color}; border-radius: ${tab_border_radius};`);
+                    const tab_color = is_active ? active_style_color : INACTIVE_TAB_STYLE;
+                    const tab_border_radius = this.format_tab_border_radius(idx, count, radius);
+                    const style = `background: ${tab_color}; border-radius: ${tab_border_radius};`;
+                    if ((button as any)._ot_style !== style) {
+                        (button as any)._ot_style = style;
+                        button.set_style(style);
+                    }
                 }
             });
-
-            id += 1;
         }
-
-        this.reset_visibility(permitted);
     }
 
-    // returns the tab button border radius based on it's order. Only curving the corners on the edges.
-    private get_tab_border_radius(idx: number): string {
-        let result = `0px 0px 0px 0px`;
+    private format_tab_border_radius(idx: number, count: number, radius: number): string {
+        if (count === 1) return `${radius}px`;
+        if (idx === 0) return `${radius}px 0px 0px ${radius}px`;
+        if (idx === count - 1) return `0px ${radius}px ${radius}px 0px`;
+        return '0px 0px 0px 0px';
+    }
 
-        // the minus 4px is to accomodate the inner radius being tighter
-        let radius = Math.max(0, this.ext.settings.active_hint_border_radius() - 4);
-        // only allow a radius up to half the tab_height
-        radius = Math.min(radius, Math.trunc(this.tabs_height / 2));
-        // set each corner's radius based on it's order
-        if (this.tabs.length === 1) result = `${radius}px`;
-        else if (idx === 0) result = `${radius}px 0px 0px ${radius}px`;
-        else if (idx === this.tabs.length - 1) result = `0px ${radius}px ${radius}px 0px`;
-
-        return result;
+    private update_tab_styles() {
+        const settings = this.ext.settings;
+        const color_value = settings.hint_color_rgba();
+        const active_style_color = `${color_value}; color: ${utils.is_dark(color_value) ? 'white' : 'black'}`;
+        const radius = Math.min(
+            Math.max(0, settings.active_hint_border_radius() - 4),
+            Math.trunc(this.tabs_height / 2),
+        );
+        const count = this.tabs.length;
+        for (let idx = 0; idx < count; idx++) {
+            const tab = this.tabs[idx];
+            const button = this.buttons.get(tab.button);
+            if (!button) continue;
+            const is_active = Ecs.entity_eq(tab.entity, this.active);
+            const tab_color = is_active ? active_style_color : INACTIVE_TAB_STYLE;
+            const style = `background: ${tab_color}; border-radius: ${this.format_tab_border_radius(idx, count, radius)};`;
+            if ((button as any)._ot_style !== style) {
+                (button as any)._ot_style = style;
+                button.set_style(style);
+            }
+        }
     }
 
     /** Connects `on_window_changed` callbacks to the newly-active window */
@@ -352,23 +386,6 @@ export class Stack {
         return this.ext.windows.get(this.active)?.meta;
     }
 
-    private bind_hint_events(tab: Tab) {
-        const settings = this.ext.settings;
-        const button = this.buttons.get(tab.button);
-        if (button) {
-            const change_id = settings.ext.connect('changed', (_, key) => {
-                if (key === 'hint-color-rgba') {
-                    this.change_tab_color(tab);
-                }
-                return false;
-            });
-            button.connect('destroy', () => {
-                settings.ext.disconnect(change_id);
-            });
-        }
-        this.change_tab_color(tab);
-    }
-
     private change_tab_color(tab: Tab) {
         const settings = this.ext.settings;
         const button = this.buttons.get(tab.button);
@@ -380,7 +397,10 @@ export class Stack {
             } else {
                 tab_color = `background: ${INACTIVE_TAB_STYLE}`;
             }
-            button.set_style(tab_color);
+            if ((button as any)._ot_style !== tab_color) {
+                (button as any)._ot_style = tab_color;
+                button.set_style(tab_color);
+            }
         }
     }
 
@@ -426,6 +446,10 @@ export class Stack {
     /** Disconnects this stack's signal, and destroys its widgets */
     destroy() {
         (global as any).display.disconnect(this.restacker);
+        if (this.hint_color_signal) {
+            this.ext.settings.ext.disconnect(this.hint_color_signal);
+            this.hint_color_signal = 0;
+        }
         this.active_disconnect();
 
         // Disconnect stack signals from each window, and unhide them.
@@ -494,9 +518,11 @@ export class Stack {
             for (const c of tabs) {
                 this.tab_disconnect(c);
                 const window = this.ext.windows.get(c.entity);
-                if (window) this.add(window);
+                if (window) this.add(window, true);
             }
 
+            this._last_tab_rect = null;
+            this.update_tab_styles();
             this.update_positions(this.rect);
             this.restack();
 
@@ -525,10 +551,7 @@ export class Stack {
         }
 
         this.tabs.splice(idx, 1);
-        for (const t of this.tabs) this.change_tab_color(t);
-        if (this.active_id !== -1 && this.tabs[this.active_id]) {
-            this.change_tab_color(this.tabs[this.active_id]);
-        }
+        this.update_tab_styles();
     }
 
     /** Removes the tab associated with the entity */
@@ -602,17 +625,22 @@ export class Stack {
         }
 
         const stack_parent = this.widgets.tabs.get_parent();
-        if (stack_parent) {
-            stack_parent.remove_child(this.widgets.tabs);
+        if (stack_parent !== parent) {
+            if (stack_parent) {
+                stack_parent.remove_child(this.widgets.tabs);
+            }
+            parent.add_child(this.widgets.tabs);
         }
-
-        parent.add_child(this.widgets.tabs);
 
         // Reposition actors on the screen, being careful about not displaying over maximized windows
         if (!window.meta.is_fullscreen() && !window.is_maximized() && !this.ext.maximized_on_active_display()) {
-            parent.set_child_above_sibling(this.widgets.tabs, actor);
+            if (this.widgets.tabs.get_previous_sibling() !== actor) {
+                parent.set_child_above_sibling(this.widgets.tabs, actor);
+            }
         } else {
-            parent.set_child_below_sibling(this.widgets.tabs, actor);
+            if (this.widgets.tabs.get_next_sibling() !== actor) {
+                parent.set_child_below_sibling(this.widgets.tabs, actor);
+            }
         }
     }
 
@@ -711,10 +739,14 @@ export class Stack {
             height: this.tabs_height + rect.height,
         };
 
-        this.widgets.tabs.x = rect.x;
-        this.widgets.tabs.y = this.stack_rect.y;
-        this.widgets.tabs.height = this.tabs_height;
-        this.widgets.tabs.width = rect.width;
+        const prev = this._last_tab_rect;
+        if (!prev || prev[0] !== rect.x || prev[1] !== this.stack_rect.y || prev[2] !== rect.width || prev[3] !== this.tabs_height) {
+            this._last_tab_rect = [rect.x, this.stack_rect.y, rect.width, this.tabs_height];
+            this.widgets.tabs.x = rect.x;
+            this.widgets.tabs.y = this.stack_rect.y;
+            this.widgets.tabs.height = this.tabs_height;
+            this.widgets.tabs.width = rect.width;
+        }
     }
 
     private watch_signals(comp: number, button: number, window: ShellWindow) {
@@ -735,14 +767,7 @@ export class Stack {
                 if (actor) {
                     (actor as any).show();
                     window.activate(false);
-
                     this.reposition();
-
-                    for (const comp of this.tabs) {
-                        this.buttons.get(comp.button)?.set_style_class_name(INACTIVE_TAB);
-                    }
-
-                    widget.set_style_class_name(ACTIVE_TAB);
                 }
             });
         });

@@ -37,7 +37,7 @@ export class OverviewLayoutManager {
                 self._origUpdateWindowPositions.apply(this, args);
 
                 // If extension is soft-disabled or auto-tiling is globally off, we don't override.
-                if (self._ext._ext_soft_disabled) return;
+                if (self._ext._ext_soft_disabled || !self._ext.auto_tiler) return;
 
                 const previews = this._windowPreviews || [];
                 if (previews.length === 0) return;
@@ -61,11 +61,11 @@ export class OverviewLayoutManager {
                     const metaWin = preview.metaWindow;
                     if (!metaWin) continue;
 
-                    // Only override for windows managed by O-Tiling that are currently tiled
-                    const winEntity = self._ext.window_entity(metaWin);
+                    // Only override for windows already managed by O-Tiling that are currently tiled
+                    const winEntity = self._ext.find_window_entity(metaWin);
                     if (!winEntity) continue;
 
-                    const isTiled = self._ext.auto_tiler?.attached.contains(winEntity);
+                    const isTiled = self._ext.auto_tiler.attached.contains(winEntity);
                     if (!isTiled) continue;
 
                     // Get actual desktop frame rect

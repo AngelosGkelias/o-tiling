@@ -265,7 +265,6 @@ export class Fork {
                 if (this.is_horizontal() ? !horizontal_fits && vertical_fits : !vertical_fits && horizontal_fits) {
                     this.orientation = this.is_horizontal() ? Lib.Orientation.VERTICAL : Lib.Orientation.HORIZONTAL;
                     this.set_ratio(this.length() / 2);
-                    minimum_sizes.clear();
                 }
             }
 

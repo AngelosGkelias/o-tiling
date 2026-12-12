@@ -17,11 +17,22 @@ export function preset_windows(ext: Ext, workspace: number, monitor: number) {
     if (!tiler) return [];
 
     const tree_workspace = ext.should_ignore_workspace(monitor) ? 0 : workspace;
-    return Array.from(ext.windows.values()).filter(w => {
-        const fork_entity = tiler.attached.get(w.entity);
-        const fork = fork_entity ? tiler.forest.forks.get(fork_entity) : null;
-        return !!fork && fork.monitor === monitor && fork.workspace === tree_workspace;
-    });
+    const toplevel = tiler.forest.find_toplevel([monitor, tree_workspace]);
+    if (!toplevel) return [];
+
+    const result = [];
+    for (const node of tiler.forest.iter(toplevel)) {
+        if (node.inner.kind === 2) {
+            const w = ext.windows.get(node.inner.entity);
+            if (w) result.push(w);
+        } else if (node.inner.kind === 3) {
+            for (const entity of node.inner.entities) {
+                const w = ext.windows.get(entity);
+                if (w) result.push(w);
+            }
+        }
+    }
+    return result;
 }
 
 export function apply_preset(ext: Ext, preset: PresetType, workspace: number, monitor: number) {
@@ -33,15 +44,41 @@ export function apply_preset(ext: Ext, preset: PresetType, workspace: number, mo
     const ws_windows = preset_windows(ext, workspace, monitor);
     if (ws_windows.length < 2) return;
 
-    // Sort by entity ID or their current coordinates to keep ordering stable
-    ws_windows.sort((a, b) => a.rect().x - b.rect().x || a.rect().y - b.rect().y);
+    // Sort by their current coordinates to keep ordering stable (cache rects once).
+    const rect_map = new Map(ws_windows.map(w => [w, w.meta.get_frame_rect()]));
+    ws_windows.sort((a, b) => {
+        const ra = rect_map.get(a)!;
+        const rb = rect_map.get(b)!;
+        return ra.x - rb.x || ra.y - rb.y;
+    });
 
-    // 1. Detach all windows from current tree (but keep ignore_detach so they don't get unmanaged)
+    // 1. Tear down the existing workspace toplevel tree in one pass instead of N incremental reflows.
+    const old_toplevel = forest.find_toplevel([monitor, tree_workspace]);
+    if (old_toplevel) {
+        const forks_to_delete: Array<Entity> = [old_toplevel];
+        for (const node of forest.iter(old_toplevel)) {
+            if (node.inner.kind === 1) {
+                forks_to_delete.push(node.inner.entity);
+            } else if (node.inner.kind === 3) {
+                forest.stacks.remove(node.inner.idx)?.destroy();
+            }
+        }
+        for (const [key, [, [m, w]]] of forest.toplevel) {
+            if (m === monitor && w === tree_workspace) {
+                forest.toplevel.delete(key);
+            }
+        }
+        for (const fork_entity of forks_to_delete) {
+            forest.delete_entity(fork_entity);
+        }
+    }
+
     for (const win of ws_windows) {
-        win.ignore_detach = true;
-        win.known_workspace = tree_workspace;
-        tiler.detach_window(ext, win.entity);
+        tiler.attached.remove(win.entity);
+        win.stack = null;
         win.smart_gapped = false;
+        win.known_workspace = tree_workspace;
+        (win.meta.get_compositor_private() as any)?.show();
     }
 
     const area = ext.monitor_work_area(monitor);
@@ -64,12 +101,8 @@ export function apply_preset(ext: Ext, preset: PresetType, workspace: number, mo
         // Register each window with its parent fork
         register_parents(forest, tiler.attached, toplevel_entity, toplevel_fork);
 
-        // 4. Measure and Tile!
+        // 4. Measure and Tile once
         forest.tile(ext, toplevel_fork, area);
-    }
-
-    for (const win of ws_windows) {
-        win.ignore_detach = false;
     }
 }
 

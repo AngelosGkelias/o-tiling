@@ -136,11 +136,15 @@ export class Config {
     private _compiled_float: CompiledRule[] = compile_rules(DEFAULT_FLOAT_RULES);
     /** Pre-compiled skip-taskbar rules for hot-path matching */
     private _compiled_skip: CompiledRule[] = compile_rules(SKIPTASKBAR_EXCEPTIONS);
+    private _float_cache: Map<string, boolean> = new Map();
+    private _title_rule_cache: Map<string, boolean> = new Map();
 
     /** Rebuild compiled rule caches after any mutation */
     private _rebuild_caches() {
         this._compiled_float = compile_rules(this.float.concat(DEFAULT_FLOAT_RULES));
         this._compiled_skip = compile_rules(this.skiptaskbarhidden.concat(SKIPTASKBAR_EXCEPTIONS));
+        this._float_cache.clear();
+        this._title_rule_cache.clear();
     }
 
     /** Add a floating exception which matches by wm_class */
@@ -165,7 +169,29 @@ export class Config {
         this.sync_to_disk();
     }
 
+    has_title_float_rule(wclass: string): boolean {
+        const cached = this._title_rule_cache.get(wclass);
+        if (cached !== undefined) return cached;
+
+        let matched = false;
+        for (const rule of this._compiled_float) {
+            if (!rule.titleRe) continue;
+            if (!rule.classRe || rule.classRe.test(wclass)) {
+                matched = true;
+                break;
+            }
+        }
+        if (this._title_rule_cache.size >= 256) this._title_rule_cache.clear();
+        this._title_rule_cache.set(wclass, matched);
+        return matched;
+    }
+
     window_shall_float(wclass: string, title: string): boolean {
+        const key = `${wclass}\0${title}`;
+        const cached = this._float_cache.get(key);
+        if (cached !== undefined) return cached;
+
+        let result = false;
         for (const rule of this._compiled_float) {
             if (rule.classRe) {
                 if (!rule.classRe.test(wclass)) {
@@ -179,18 +205,21 @@ export class Config {
                 }
             }
 
-            return rule.disabled ? false : true;
+            result = rule.disabled ? false : true;
+            break;
         }
 
-        return false;
+        if (this._float_cache.size >= 512) this._float_cache.clear();
+        this._float_cache.set(key, result);
+        return result;
     }
 
     skiptaskbar_shall_hide(meta_window: any) {
-        const wmclass = meta_window.get_wm_class();
-        const wmtitle = meta_window.get_title();
-
         const isSkip = typeof meta_window.is_skip_taskbar === 'function' ? meta_window.is_skip_taskbar() : !!meta_window.skip_taskbar;
         if (!isSkip) return false;
+
+        const wmclass = meta_window.get_wm_class();
+        const wmtitle = meta_window.get_title();
 
         for (const rule of this._compiled_skip) {
             if (rule.classRe) {
@@ -241,7 +270,15 @@ export class Config {
     }
 
     to_json(): string {
-        return JSON.stringify(this, set_to_json, 2);
+        return JSON.stringify(
+            {
+                float: this.float,
+                skiptaskbarhidden: this.skiptaskbarhidden,
+                log_on_focus: this.log_on_focus,
+            },
+            set_to_json,
+            2,
+        );
     }
 
     toggle_system_exception(wmclass: string | undefined, wmtitle: string | undefined, disabled: boolean) {
@@ -300,7 +337,7 @@ export class Config {
                 const example = new Config();
 
                 const stream = conf.create(Gio.FileCreateFlags.NONE, null);
-                stream.write_all(JSON.stringify(example, undefined, 2), null);
+                stream.write_all(example.to_json(), null);
                 stream.close(null);
             }
 
@@ -330,22 +367,25 @@ export class Config {
         }
     }
 
-    private static write(data: string): Result<null> {
-        try {
-            const file = Config.gio_file();
-            if (file.tag === 1) return file;
-
-            file.value.replace_contents(data, null, false, Gio.FileCreateFlags.NONE, null);
-
-            return { tag: 0, value: null };
-        } catch (why) {
-            return { tag: 1, why: `failed to write to config: ${why}` };
+    private static write_async(data: string) {
+        const file = Config.gio_file();
+        if (file.tag === 1) {
+            log.error(`failed to save floating exceptions: ${file.why}`);
+            return;
         }
+
+        const bytes = new TextEncoder().encode(data);
+        file.value.replace_contents_async(bytes, null, false, Gio.FileCreateFlags.NONE, null, (obj: any, res: any) => {
+            try {
+                obj.replace_contents_finish(res);
+            } catch (why) {
+                log.error(`failed to save floating exceptions: ${why}`);
+            }
+        });
     }
 
     sync_to_disk() {
-        const result = Config.write(this.to_json());
-        if (result.tag === 1) log.error(`failed to save floating exceptions: ${result.why}`);
+        Config.write_async(this.to_json());
     }
 }
 

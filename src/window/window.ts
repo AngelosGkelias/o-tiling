@@ -23,14 +23,14 @@ const { OnceCell } = once_cell;
 
 export var window_tracker = Shell.WindowTracker.get_default();
 
-/** Contains SourceID of an active hint operation. Used to clean up on extension disable. */
-let ACTIVE_HINT_SHOW_ID: number | null = null;
-
 const WM_TITLE_BLACKLIST: Array<string> = [
     'Firefox',
     'Nightly', // Firefox Nightly
     'Tor Browser',
 ];
+
+const BROWSER_CLASSES: Array<string> = ['firefox', 'chrome', 'chromium', 'brave', 'opera', 'vivaldi'];
+const FOCUS_POSITIONS: Array<focus.FocusPosition> = Object.values(focus.FocusPosition);
 
 /** Max settle retries while waiting for Mutter to reflect the tiled rect. */
 const BORDER_SETTLE_MAX_TRIES = 8;
@@ -60,59 +60,68 @@ interface X11Info {
 
 /** Cleanup global main loop sources in window module */
 export function cleanup_main_loop_sources() {
-    if (ACTIVE_HINT_SHOW_ID !== null) {
-        GLib.source_remove(ACTIVE_HINT_SHOW_ID);
-        ACTIVE_HINT_SHOW_ID = null;
-    }
+    // Per-window show timers are owned and cancelled by ShellWindow.hide_border() / destroy().
 }
 
 // True if Clutter key-focus is on the top panel, Quick Settings, Dash-to-Dock, or system indicators instead of a window.
 function is_panel_actor(focused_actor: Clutter.Actor | null): boolean {
     if (!focused_actor) return false;
 
+    const panel = (Main as any).panel;
     // Fast path: check if it's inside Main.panel directly
-    if ((Main as any).panel?.contains?.(focused_actor)) return true;
+    if (panel?.contains?.(focused_actor)) return true;
 
-    // A window actor always exposes get_meta_window — bail out immediately.
-    if (typeof (focused_actor as any).get_meta_window === 'function') return false;
+    const stage = (global as any).stage;
+    const window_group = (global as any).window_group;
 
     // Walk up the Clutter actor tree up to 20 levels.
     let actor: Clutter.Actor | null = focused_actor;
     for (let depth = 0; depth < 20 && actor !== null; depth++) {
+        if (actor === stage || actor === window_group) return false;
+        // A window actor always exposes get_meta_window — bail out immediately (also stops MetaSurfaceActor children on step 1).
+        if (typeof (actor as any).get_meta_window === 'function') return false;
+
+        if (
+            actor === panel ||
+            actor === panel?.statusArea?.activities ||
+            (actor as any) === panel?._centerBox ||
+            (actor as any) === panel?._leftBox ||
+            (actor as any) === panel?._rightBox
+        ) {
+            return true;
+        }
+
         const style_class: string = (actor as any).style_class ?? '';
         const name: string = (actor as any).name ?? '';
 
         if (
-            // ── Top panel buttons / corners (GNOME 48–50) ─────────────────────────
-            style_class.includes('panel-button') ||
-            style_class.includes('panel-corner') ||
-            style_class.includes('panel-status-button') ||
-            style_class.includes('activities') ||
+            (style_class.length > 0 && (
+                // ── Top panel buttons / corners (GNOME 48–50) ─────────────────────────
+                style_class.includes('panel-button') ||
+                style_class.includes('panel-corner') ||
+                style_class.includes('panel-status-button') ||
+                style_class.includes('activities') ||
 
-            // ── System status / indicator area ─────────────────────────────────────
-            style_class.includes('panel-status-indicators-box') ||
-            style_class.includes('aggregate-menu') ||
-            style_class.includes('system-status-area') ||
-            style_class.includes('quick-settings') ||
-            style_class.includes('quick-settings-system-item') ||
-            name === 'quickSettings' ||
-            name === 'quickSettingsBox' ||
-            style_class.includes('clock-display') ||
-            name === 'dateMenu' ||
+                // ── System status / indicator area ─────────────────────────────────────
+                style_class.includes('panel-status-indicators-box') ||
+                style_class.includes('aggregate-menu') ||
+                style_class.includes('system-status-area') ||
+                style_class.includes('quick-settings') ||
+                style_class.includes('quick-settings-system-item') ||
+                style_class.includes('clock-display') ||
 
-            // ── Dock / Dash-to-Dock / Ubuntu dock ─────────────────────────────────
-            style_class.includes('dash-item') ||
-            style_class.includes('dash-container') ||
-            style_class.includes('dashtodock') ||
-            name === 'dashtodockContainer' ||
-            name === 'dash' ||
-
-            // ── Direct panel actor references ──────────────────────────────────────
-            actor === (Main as any).panel ||
-            actor === (Main as any).panel?.statusArea?.activities ||
-            (actor as any) === (Main as any).panel?._centerBox ||
-            (actor as any) === (Main as any).panel?._leftBox ||
-            (actor as any) === (Main as any).panel?._rightBox
+                // ── Dock / Dash-to-Dock / Ubuntu dock ─────────────────────────────────
+                style_class.includes('dash-item') ||
+                style_class.includes('dash-container') ||
+                style_class.includes('dashtodock')
+            )) ||
+            (name.length > 0 && (
+                name === 'quickSettings' ||
+                name === 'quickSettingsBox' ||
+                name === 'dateMenu' ||
+                name === 'dashtodockContainer' ||
+                name === 'dash'
+            ))
         ) {
             return true;
         }
@@ -182,6 +191,16 @@ export class ShellWindow {
     /** GLib source ID coalescing bursts of size/position changes so the border tracks settled Wayland geometry. */
     private _border_layout_debounce_id: number | null = null;
 
+    /** Per-window post-show refresh timeout ID (replaces shared global timer). */
+    private _border_show_id: number | null = null;
+
+    private _last_border_style: string | null = null;
+    private _last_border_rect: [number, number, number, number] | null = null;
+    private _border_maximized: boolean = false;
+    private _is_browser_cache: boolean | null = null;
+    private _last_shall_float: boolean | null = null;
+    private _last_title_was_steam: boolean = false;
+
     prev_rect: null | Rectangle = null;
 
     window_app: any;
@@ -225,13 +244,7 @@ export class ShellWindow {
         this.bind_window_events();
         this.bind_hint_events();
 
-
-
         this.hide_border();
-        this.restack();
-        this.update_border_layout();
-
-        if ((this.meta.get_compositor_private() as any)?.get_stage()) this.on_style_changed();
     }
 
     activate(move_mouse: boolean = true): void {
@@ -256,9 +269,26 @@ export class ShellWindow {
                     this.workspace_changed();
                 }),
                 this.meta.connect('notify::wm-class', () => {
+                    this._is_browser_cache = null;
+                    this._last_shall_float = null;
                     this.ext.on_window_tilability_changed(this);
                 }),
                 this.meta.connect('notify::title', () => {
+                    if (!this.ext.auto_tiler) return;
+                    const wm_class = this.meta.get_wm_class() ?? '';
+                    const title = this.meta.get_title() ?? '';
+                    const is_steam = title === 'Steam';
+                    const shall_float = wm_class.length > 0 && this.ext.conf.window_shall_float(wm_class, title);
+                    if (
+                        this._last_shall_float !== null &&
+                        shall_float === this._last_shall_float &&
+                        !is_steam &&
+                        !this._last_title_was_steam
+                    ) {
+                        return;
+                    }
+                    this._last_shall_float = shall_float;
+                    this._last_title_was_steam = is_steam;
                     this.ext.on_window_tilability_changed(this);
                 }),
                 this.meta.connect('notify::window-type', () => {
@@ -273,60 +303,9 @@ export class ShellWindow {
     private bind_hint_events() {
         if (!this.border) return;
 
-        const settings = this.ext.settings;
-        const change_id = settings.ext.connect('changed', (_, key) => {
-            if (this.border) {
-                if (key === 'hint-color-rgba' ||
-                    key === 'active-hint-overlay-enabled' ||
-                    key === 'active-hint-overlay-color-rgba' ||
-                    key === 'active-hint-border-radius' ||
-                    key === 'active-hint-border-width' ||
-                    key === 'active-hint-overlay-opacity' ||
-                    key === 'active-hint-overlay-all-windows'
-                ) {
-                    this.update_hint_colors();
-                    this.update_border_layout();
-                }
-            }
-            return false;
-        });
-
-        this.border.connect('destroy', () => {
-            settings.ext.disconnect(change_id);
-        });
         this.border.connect('style-changed', () => {
             this.on_style_changed();
         });
-
-        this.update_hint_colors();
-    }
-
-    /** Refreshes border hint and overlay colors from current settings. */
-    private update_hint_colors() {
-        const settings = this.ext.settings;
-        const color_value = settings.hint_color_rgba();
-        const overlay_color_val = settings.active_hint_overlay_color_rgba();
-        const overlay_base = overlay_color_val === 'auto' ? color_value : overlay_color_val;
-
-        if (this.ext.overlay) {
-            const orig_overlay = 'rgba(53, 132, 228, 0.3)';
-            let final_color = overlay_base;
-
-            if (overlay_color_val === 'auto') {
-                if (utils.is_dark(color_value)) {
-                    final_color = orig_overlay;
-                } else {
-                    final_color = utils.set_alpha(color_value, 0.3);
-                }
-            } else {
-                final_color = utils.set_alpha(overlay_base, 0.3);
-            }
-
-            const radius_value = settings.active_hint_border_radius();
-            this.ext.overlay.set_style(`background: ${final_color}; border-radius: ${radius_value}px;`);
-        }
-
-        this.update_border_style();
     }
 
     async cmdline(): Promise<string | null> {
@@ -335,13 +314,11 @@ export class ShellWindow {
         if (-1 === pid) return out;
 
         const path = '/proc/' + pid + '/cmdline';
-        if (!utils.exists(path)) return out;
-
         const result = await utils.read_to_string(path);
         if (result.kind === 1) {
             out = result.value.trim();
         } else {
-            log.error(`failed to fetch cmdline: ${(result as any).value.format ? (result as any).value.format() : result.value}`);
+            log.debug(`failed to fetch cmdline: ${(result as any).value.format ? (result as any).value.format() : result.value}`);
         }
 
         return out;
@@ -535,7 +512,6 @@ export class ShellWindow {
             ext.register({ tag: 2, window: this, kind: { tag: 1 } });
             if (on_complete) ext.register_fn(on_complete);
             if (meta.appears_focused) {
-                this.update_border_layout();
                 ext.show_border_on_focused();
             }
         }
@@ -607,42 +583,45 @@ export class ShellWindow {
         // A freshly spawned auto-tiled window isn't placed yet — wait for the first tile pass.
         if (this._border_pending_initial_tile) return;
 
-        this.update_border_layout();
-        this.update_border_style();
+        const border = this.border;
+        if (!this.ext.settings.active_hint()) {
+            this.hide_border();
+            return;
+        }
 
-        if (this.ext.settings.active_hint()) {
-            const border = this.border;
+        const overlay_all_active =
+            this.ext.settings.active_hint_overlay_enabled() &&
+            this.ext.settings.active_hint_overlay_all_windows();
 
-            const overlay_all_active = this.ext.settings.active_hint_overlay_enabled() && this.ext.settings.active_hint_overlay_all_windows();
+        const permitted = () =>
+            this.actor_exists() &&
+            this.ext.settings.active_hint() &&
+            (overlay_all_active || (this.ext.focus_window() === this && this.meta.appears_focused)) &&
+            !this.meta.is_fullscreen() &&
+            (!this.is_maximized() || this.is_snap_edge()) &&
+            !this.meta.minimized &&
+            !this.smart_gapped;
 
-            const permitted = () =>
-                this.actor_exists() &&
-                this.ext.settings.active_hint() &&
-                (overlay_all_active || (this.ext.focus_window() == this && this.meta.appears_focused)) &&
-                !this.meta.is_fullscreen() &&
-                (!this.is_maximized() || this.is_snap_edge()) &&
-                !this.meta.minimized &&
-                !this.smart_gapped;
+        if (permitted()) {
+            this.update_border_style();
+            this.update_border_layout();
+            this.restack();
+            border.show();
 
-            if (permitted()) {
-                this.restack();
-                border.show();
-
-                if (ACTIVE_HINT_SHOW_ID !== null) GLib.source_remove(ACTIVE_HINT_SHOW_ID);
-                ACTIVE_HINT_SHOW_ID = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                    ACTIVE_HINT_SHOW_ID = null;
-                    if (this.border !== border) return GLib.SOURCE_REMOVE;
-                    if (permitted()) {
-                        this.update_border_layout();
-                        border.show();
-                    } else {
-                        border.hide();
-                    }
-                    return GLib.SOURCE_REMOVE;
-                });
-            } else {
-                border.hide();
-            }
+            if (this._border_show_id !== null) GLib.source_remove(this._border_show_id);
+            this._border_show_id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                this._border_show_id = null;
+                if (this.border !== border) return GLib.SOURCE_REMOVE;
+                if (permitted()) {
+                    this.update_border_layout();
+                    border.show();
+                } else {
+                    border.hide();
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        } else {
+            this.hide_border();
         }
     }
 
@@ -719,7 +698,6 @@ export class ShellWindow {
 
     /** Sorts the window/always-top group with each window border based on the update state (NORMAL, RAISED, WORKSPACE_CHANGED). */
     restack(_updateState: RESTACK_STATE = RESTACK_STATE.NORMAL, immediate: boolean = false) {
-        this.update_border_layout();
         if (
             this.meta.is_fullscreen() ||
             (this.is_maximized() && !this.is_snap_edge()) ||
@@ -729,19 +707,19 @@ export class ShellWindow {
             return;
         }
 
+        if (!this.ext.settings.active_hint() || !this.border) return;
+
         let id: number;
         const action = () => {
             if (typeof id !== 'undefined' && this._restack_id === id) {
                 this._restack_id = null;
             }
 
-            if (!this.border) return GLib.SOURCE_REMOVE;
-
-            if (!this.actor_exists()) return GLib.SOURCE_REMOVE;
+            if (!this.border || !this.actor_exists()) return GLib.SOURCE_REMOVE;
 
             const border = this.border;
             const actor = (this.meta.get_compositor_private() as any);
-            if (!actor || !border) return GLib.SOURCE_REMOVE;
+            if (!actor) return GLib.SOURCE_REMOVE;
 
             const parent = actor.get_parent();
             if (!parent) return GLib.SOURCE_REMOVE;
@@ -765,66 +743,80 @@ export class ShellWindow {
 
     /** Places the border above its window, below always-on-top windows and managed popups. */
     stack_border_above_window(actor: any, parent: any, border: any) {
-        if (border.get_parent() !== parent) {
-            if (border.get_parent()) {
-                border.get_parent()!.remove_child(border);
+        const current_parent = border.get_parent();
+        if (current_parent !== parent) {
+            if (current_parent) {
+                current_parent.remove_child(border);
             }
             parent.add_child(border);
         }
 
-        parent.set_child_above_sibling(border, actor);
+        let first_above: any = null;
+        let candidates: Set<any> | null = null;
 
-        for (const above_actor of (global as any).get_window_actors()) {
-            const meta = above_actor.get_meta_window();
-            if (!meta || !meta.is_above()) continue;
-            if (above_actor !== actor && above_actor.get_parent() === parent) {
-                parent.set_child_below_sibling(border, above_actor);
-                break;
+        const window_actors = (global as any).get_window_actors();
+        for (let i = 0; i < window_actors.length; i++) {
+            const win_actor = window_actors[i];
+            if (win_actor.get_parent() !== parent) continue;
+            const meta = win_actor.get_meta_window();
+            if (!meta) continue;
+
+            if (first_above === null && win_actor !== actor && meta.is_above()) {
+                first_above = win_actor;
             }
-        }
 
-        const siblings: Array<any> = parent.get_children();
-        const candidates: Set<any> = new Set();
-
-        for (const window of this.ext.windows.values()) {
-            const trans_parent = window.meta.get_transient_for();
-            if (!trans_parent) continue;
-            const parent_actor = trans_parent.get_compositor_private() as any;
-            if (parent_actor !== actor) continue;
-            const window_actor = window.meta.get_compositor_private() as any;
-            if (window_actor && window_actor.get_parent() === parent) {
-                candidates.add(window_actor);
-            }
-        }
-
-        for (const popup_actor of (global as any).get_window_actors()) {
-            const wtype = popup_actor.get_meta_window()?.get_window_type();
+            const wtype = meta.get_window_type();
             if (
                 wtype === Meta.WindowType.DROPDOWN_MENU ||
                 wtype === Meta.WindowType.POPUP_MENU ||
                 wtype === Meta.WindowType.COMBO ||
                 wtype === Meta.WindowType.TOOLTIP
             ) {
-                if (popup_actor.get_parent() === parent) {
-                    candidates.add(popup_actor);
-                }
+                if (candidates === null) candidates = new Set();
+                candidates.add(win_actor);
             }
         }
 
-        if (candidates.size > 0) {
-            // Find the candidate with the lowest index among siblings (closest to bottom).
+        for (const window of this.ext.windows.values()) {
+            const trans_parent = window.meta.get_transient_for();
+            if (trans_parent !== this.meta) continue;
+            const window_actor = window.meta.get_compositor_private() as any;
+            if (window_actor && window_actor.get_parent() === parent) {
+                if (candidates === null) candidates = new Set();
+                candidates.add(window_actor);
+            }
+        }
+
+        if (candidates !== null && candidates.size > 0) {
             let lowest: any = null;
-            let lowest_idx = siblings.length;
-            for (const candidate of candidates) {
-                const idx = siblings.indexOf(candidate);
-                if (idx !== -1 && idx < lowest_idx) {
-                    lowest_idx = idx;
-                    lowest = candidate;
+            if (candidates.size === 1) {
+                lowest = candidates.values().next().value;
+            } else {
+                const siblings: Array<any> = parent.get_children();
+                for (let i = 0; i < siblings.length; i++) {
+                    if (candidates.has(siblings[i])) {
+                        lowest = siblings[i];
+                        break;
+                    }
                 }
             }
             if (lowest !== null) {
-                parent.set_child_below_sibling(border, lowest);
+                if (border.get_next_sibling() !== lowest) {
+                    parent.set_child_below_sibling(border, lowest);
+                }
+                return;
             }
+        }
+
+        if (first_above !== null) {
+            if (border.get_next_sibling() !== first_above) {
+                parent.set_child_below_sibling(border, first_above);
+            }
+            return;
+        }
+
+        if (border.get_previous_sibling() !== actor) {
+            parent.set_child_above_sibling(border, actor);
         }
     }
 
@@ -832,64 +824,58 @@ export class ShellWindow {
         // Do NOT cancel the settle timer here: focus bookkeeping runs hide_border()
         // on every window, which would disarm the settle and let a follow-up
         // show_border() flash the hint at the pre-tile rect.
+        if (this._border_show_id !== null) {
+            GLib.source_remove(this._border_show_id);
+            this._border_show_id = null;
+        }
         const b = this.border;
-        if (b) b.hide();
+        if (b && b.visible) b.hide();
     }
 
     update_border_layout() {
-        let { x, y, width, height } = this.meta.get_frame_rect();
-
         const border = this.border;
-        // Read live from theme node to avoid cache staleness during rapid window_changed events.
-        let borderSize = (border?.get_stage())
-            ? border.get_theme_node().get_border_width(St.Side.TOP)
-            : this.border_size;
+        if (!border) return;
 
-        if (border) {
-            if (!(this.is_maximized() || this.is_snap_edge())) {
-                border.remove_style_class_name('o-tiling-border-maximize');
-            } else {
-                borderSize = 0;
+        const is_max = this.is_maximized() || this.is_snap_edge();
+        if (is_max !== this._border_maximized) {
+            this._border_maximized = is_max;
+            if (is_max) {
                 border.add_style_class_name('o-tiling-border-maximize');
-            }
-
-            const stack_number = this.stack;
-            let dimensions = null;
-
-            if (stack_number !== null) {
-                const stack = this.ext.auto_tiler?.forest.stacks.get(stack_number);
-                if (stack) {
-                    let stack_tab_height = stack.tabs_height;
-
-                    if (borderSize === 0 || this.grab) {
-                        stack_tab_height = 0;
-                    }
-
-                    dimensions = [
-                        x - borderSize,
-                        y - stack_tab_height - borderSize,
-                        width + 2 * borderSize,
-                        height + stack_tab_height + 2 * borderSize,
-                    ];
-                }
             } else {
-                dimensions = [x - borderSize, y - borderSize, width + 2 * borderSize, height + 2 * borderSize];
-            }
-
-            if (dimensions) {
-                [x, y, width, height] = dimensions;
-
-                const workspace = this.meta.get_workspace();
-
-                if (workspace === null) return;
-
-                border.set_position(x, y);
-                border.set_size(width, height);
+                border.remove_style_class_name('o-tiling-border-maximize');
             }
         }
+
+        const borderSize = is_max ? 0 : this.border_size;
+        const rect = this.meta.get_frame_rect();
+        let x = rect.x - borderSize;
+        let y = rect.y - borderSize;
+        let width = rect.width + 2 * borderSize;
+        let height = rect.height + 2 * borderSize;
+
+        const stack_number = this.stack;
+        if (stack_number !== null) {
+            const stack = this.ext.auto_tiler?.forest.stacks.get(stack_number);
+            if (!stack) return;
+            const stack_tab_height = borderSize === 0 || this.grab ? 0 : stack.tabs_height;
+            y -= stack_tab_height;
+            height += stack_tab_height;
+        }
+
+        if (this.meta.get_workspace() === null) return;
+
+        const prev = this._last_border_rect;
+        if (prev && prev[0] === x && prev[1] === y && prev[2] === width && prev[3] === height) {
+            return;
+        }
+        this._last_border_rect = [x, y, width, height];
+        border.set_position(x, y);
+        border.set_size(width, height);
     }
 
     update_border_style() {
+        if (!this.border) return;
+
         const { settings } = this.ext;
         const color_value = settings.hint_color_rgba();
         const radius_value = settings.active_hint_border_radius();
@@ -902,49 +888,57 @@ export class ShellWindow {
         // true (default) = tint focused only; false = tint all tiled windows.
         const only_active = settings.active_hint_overlay_only_active();
 
-        if (this.border) {
-            const is_focused = this.meta.appears_focused;
-            const overlay_color_val = settings.active_hint_overlay_color_rgba();
-            // 'auto' means fall back to the GNOME accent / border color.
-            const overlay_base = overlay_color_val === 'auto' ? color_value : overlay_color_val;
+        const is_focused = this.meta.appears_focused;
+        const overlay_color_val = settings.active_hint_overlay_color_rgba();
+        // 'auto' means fall back to the GNOME accent / border color.
+        const overlay_base = overlay_color_val === 'auto' ? color_value : overlay_color_val;
 
-            const is_maximized_os = this.is_maximized() || this.is_snap_edge();
-            let current_radius = is_maximized_os ? 0 : radius_value;
+        const is_maximized_os = this.is_maximized() || this.is_snap_edge();
+        let current_radius = is_maximized_os ? 0 : radius_value;
 
-            if (!is_maximized_os && this.is_browser()) {
-                current_radius = Math.min(current_radius, 12);
-            }
+        if (!is_maximized_os && this.is_browser()) {
+            current_radius = Math.min(current_radius, 12);
+        }
 
-            // show_tint: overlay enabled + not maximized + (focused-only mode requires focus)
-            const show_tint = overlay_opacity > 0 && !is_maximized_os &&
-                (only_active ? is_focused : true);
+        // show_tint: overlay enabled + not maximized + (focused-only mode requires focus)
+        const show_tint = overlay_opacity > 0 && !is_maximized_os &&
+            (only_active ? is_focused : true);
 
-            const total_radius = is_focused ? current_radius + width_value : current_radius;
+        const total_radius = is_focused ? current_radius + width_value : current_radius;
+        this.border_size = is_focused ? width_value : 0;
 
-            const border_style = is_focused
-                ? `border-color: ${color_value}; border-radius: ${total_radius}px; border-width: ${width_value}px; outline: none; background-color: transparent; background-clip: padding-box; box-shadow: none;`
-                : `border-color: transparent; border-radius: ${total_radius}px; border-width: 0px; outline: none; background-color: transparent; background-clip: padding-box; box-shadow: none;`;
+        const border_style = is_focused
+            ? `border-color: ${color_value}; border-radius: ${total_radius}px; border-width: ${width_value}px; outline: none; background-color: transparent; background-clip: padding-box; box-shadow: none;`
+            : `border-color: transparent; border-radius: ${total_radius}px; border-width: 0px; outline: none; background-color: transparent; background-clip: padding-box; box-shadow: none;`;
 
+        if (border_style !== this._last_border_style) {
+            this._last_border_style = border_style;
             this.border.set_style(border_style);
+        }
 
-            if (this.tint) {
-                const tint_style = show_tint
-                    ? `background-color: ${utils.set_alpha(overlay_base, overlay_opacity)}; border-radius: ${total_radius}px;`
-                    : `background-color: rgba(0, 0, 0, 0.01); border-radius: ${total_radius}px;`;
-
+        if (this.tint) {
+            if (show_tint) {
+                const tint_style = `background-color: ${utils.set_alpha(overlay_base, overlay_opacity)}; border-radius: ${total_radius}px;`;
                 this.tint.update(tint_style);
+            } else {
+                this.tint.hide();
             }
         }
     }
 
     private window_changed() {
+        const focused = this.meta.appears_focused;
+        const border_visible = this.border?.visible ?? false;
+        if (!focused && !border_visible && this._border_settle_id === null) return;
         if (clutter_focus_is_shell_panel()) return; // skip if focus is on a shell panel/dock
         // Restart the pending settle on geometry change so the hint appears at the final rect.
         if (this._border_settle_id !== null) {
             this.arm_border_settle();
         }
-        this.schedule_border_layout_update();
-        if (!this.meta.appears_focused) return; // skip border pipeline if not focused
+        if (focused || border_visible) {
+            this.schedule_border_layout_update();
+        }
+        if (!focused) return; // skip border pipeline if not focused
         this.ext.show_border_on_focused();
     }
 
@@ -962,24 +956,32 @@ export class ShellWindow {
     }
 
     private window_raised() {
-        log.debug(`window_raised: ${this.meta.get_wm_class()}`);
-        if (clutter_focus_is_shell_panel()) return; // skip if Clutter focus is on panel/dock
         if (!this.meta.appears_focused) return;     // skip spurious raises after focus loss
-        this.restack(RESTACK_STATE.RAISED);
-        if (this.ext._bordered_entity === this.entity && this.border?.visible) return; // already owns the border and it's showing
+        if (log.log_level() > log.LOG_LEVELS.INFO) {
+            log.debug(`window_raised: ${this.meta.get_wm_class()}`);
+        }
+        if (clutter_focus_is_shell_panel()) return; // skip if Clutter focus is on panel/dock
+        if (this.ext._bordered_entity === this.entity && this.border?.visible) {
+            this.restack(RESTACK_STATE.RAISED);
+            return;
+        }
         this.ext.show_border_on_focused();
     }
 
     private workspace_changed() {
-        this.restack(RESTACK_STATE.WORKSPACE_CHANGED);
+        if (this.border?.visible) {
+            this.restack(RESTACK_STATE.WORKSPACE_CHANGED);
+        }
     }
 
 
     private is_browser(): boolean {
+        if (this._is_browser_cache !== null) return this._is_browser_cache;
         const wm_class = this.meta.get_wm_class();
         if (!wm_class) return false;
-        const browsers = ['firefox', 'chrome', 'chromium', 'brave', 'opera', 'vivaldi'];
-        return browsers.some((b) => wm_class.toLowerCase().includes(b));
+        const lower = wm_class.toLowerCase();
+        this._is_browser_cache = BROWSER_CLASSES.some((b) => lower.includes(b));
+        return this._is_browser_cache;
     }
 
     destroy() {
@@ -995,6 +997,10 @@ export class ShellWindow {
         if (this._border_layout_debounce_id !== null) {
             GLib.source_remove(this._border_layout_debounce_id);
             this._border_layout_debounce_id = null;
+        }
+        if (this._border_show_id !== null) {
+            GLib.source_remove(this._border_show_id);
+            this._border_show_id = null;
         }
         if (this.border) {
             this.border.destroy(); // also destroys this.tint.actor, which is its child
@@ -1033,24 +1039,23 @@ export function activate(ext: Ext, move_mouse: boolean, win: Meta.Window) {
         }
         win.raise();
 
-        const pointer_placement_permitted =
+        if (
             move_mouse &&
             (Main as any).modalCount === 0 &&
-            !(Main as any).layoutManager?.modalDialogGroup?.get_children()?.length &&
-            ext.settings.mouse_cursor_follows_active_window() &&
-            !pointer_already_on_window(win) &&
-            pointer_in_work_area();
-
-        if (pointer_placement_permitted) {
-            place_pointer_on(ext, win);
+            !(Main as any).layoutManager?.modalDialogGroup?.get_n_children?.() &&
+            ext.settings.mouse_cursor_follows_active_window()
+        ) {
+            const cursor = lib.cursor_rect();
+            if (!cursor.intersects(win.get_frame_rect()) && pointer_in_work_area(cursor)) {
+                place_pointer_on(ext, win);
+            }
         }
     } catch (error) {
         log.error(`failed to activate window: ${error}`);
     }
 }
 
-function pointer_in_work_area(): boolean {
-    const cursor = lib.cursor_rect();
+function pointer_in_work_area(cursor: Rectangle): boolean {
     const indice = lib.active_monitor_index();
     const mon = (global as any).workspace_manager.get_active_workspace().get_work_area_for_monitor(indice);
 
@@ -1062,8 +1067,7 @@ function place_pointer_on(ext: Ext, win: Meta.Window) {
     let x = rect.x;
     let y = rect.y;
 
-    const key = Object.keys(focus.FocusPosition)[ext.settings.mouse_cursor_focus_location()];
-    const pointer_position_ = focus.FocusPosition[key as keyof typeof focus.FocusPosition];
+    const pointer_position_ = FOCUS_POSITIONS[ext.settings.mouse_cursor_focus_location()];
 
     switch (pointer_position_) {
         case focus.FocusPosition.TopLeft:
@@ -1092,10 +1096,4 @@ function place_pointer_on(ext: Ext, win: Meta.Window) {
     }
 
     (global as any).stage.get_context().get_backend().get_default_seat().warp_pointer(x, y);
-}
-
-function pointer_already_on_window(meta: Meta.Window): boolean {
-    const cursor = lib.cursor_rect();
-
-    return cursor.intersects(meta.get_frame_rect());
 }

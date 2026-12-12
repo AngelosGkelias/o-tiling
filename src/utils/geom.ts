@@ -78,32 +78,67 @@ export function leftward_distance(win_a: Meta.Window, win_b: Meta.Window) {
     return directional_distance(win_a.get_frame_rect(), win_b.get_frame_rect(), east, west);
 }
 
-export function nearest_side(ext: Ext, origin: [number, number], rect: Rectangular): [number, Side] {
-    const left = west(rect),
-        top = north(rect),
-        right = east(rect),
-        bottom = south(rect),
-        ctr = center(rect);
+function dist_sq(ax: number, ay: number, bx: number, by: number): number {
+    const dx = bx - ax;
+    const dy = by - ay;
+    return dx * dx + dy * dy;
+}
 
-    const left_distance = distance(origin, left),
-        top_distance = distance(origin, top),
-        right_distance = distance(origin, right),
-        bottom_distance = distance(origin, bottom),
-        center_distance = distance(origin, ctr);
+export function nearest_side(
+    ext: Ext,
+    origin: [number, number],
+    rect: Rectangular,
+    allow_center?: boolean,
+): [number, Side] {
+    const ox = origin[0];
+    const oy = origin[1];
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
 
-    let nearest: [number, Side] =
-        left_distance < right_distance ? [left_distance, Side.LEFT] : [right_distance, Side.RIGHT];
+    const left_sq = dist_sq(ox, oy, rect.x, cy);
+    const right_sq = dist_sq(ox, oy, rect.x + rect.width, cy);
+    let min_sq = left_sq;
+    let side = Side.LEFT;
+    if (right_sq < min_sq) {
+        min_sq = right_sq;
+        side = Side.RIGHT;
+    }
 
-    if (top_distance < nearest[0]) nearest = [top_distance, Side.TOP];
-    if (bottom_distance < nearest[0]) nearest = [bottom_distance, Side.BOTTOM];
-    if (ext.settings.stacking_with_mouse() && center_distance < nearest[0]) nearest = [center_distance, Side.CENTER];
+    const top_sq = dist_sq(ox, oy, cx, rect.y);
+    if (top_sq < min_sq) {
+        min_sq = top_sq;
+        side = Side.TOP;
+    }
 
-    return nearest;
+    const bottom_sq = dist_sq(ox, oy, cx, rect.y + rect.height);
+    if (bottom_sq < min_sq) {
+        min_sq = bottom_sq;
+        side = Side.BOTTOM;
+    }
+
+    if (allow_center ?? ext.settings.stacking_with_mouse()) {
+        const center_sq = dist_sq(ox, oy, cx, cy);
+        if (center_sq < min_sq) {
+            min_sq = center_sq;
+            side = Side.CENTER;
+        }
+    }
+
+    return [Math.sqrt(min_sq), side];
 }
 
 export function shortest_side(origin: [number, number], rect: Rectangular): number {
-    let shortest = distance(origin, west(rect));
-    shortest = Math.min(shortest, distance(origin, north(rect)));
-    shortest = Math.min(shortest, distance(origin, east(rect)));
-    return Math.min(shortest, distance(origin, south(rect)));
+    const ox = origin[0];
+    const oy = origin[1];
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+
+    let min_sq = dist_sq(ox, oy, rect.x, cy);
+    const top_sq = dist_sq(ox, oy, cx, rect.y);
+    if (top_sq < min_sq) min_sq = top_sq;
+    const right_sq = dist_sq(ox, oy, rect.x + rect.width, cy);
+    if (right_sq < min_sq) min_sq = right_sq;
+    const bottom_sq = dist_sq(ox, oy, cx, rect.y + rect.height);
+    if (bottom_sq < min_sq) min_sq = bottom_sq;
+    return Math.sqrt(min_sq);
 }

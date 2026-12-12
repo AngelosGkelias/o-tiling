@@ -388,8 +388,6 @@ export class Tiler {
                 } else if (!Node.stack_move_left(ext, forest, inner, fentity)) {
                     detach(Lib.Orientation.HORIZONTAL, false);
                 }
-
-                ext.auto_tiler.update_stack(ext, inner);
                 break;
 
             case Direction.Right:
@@ -399,8 +397,6 @@ export class Tiler {
                 } else if (!Node.stack_move_right(ext, forest, inner, fentity)) {
                     detach(Lib.Orientation.HORIZONTAL, true);
                 }
-
-                ext.auto_tiler.update_stack(ext, inner);
                 break;
 
             case Direction.Up:
@@ -544,18 +540,7 @@ export class Tiler {
                 // Check if we are moving onto a stack, and if so, move into the stack.
                 const stack_info = at.find_stack(move_to.entity);
                 if (stack_info) {
-                    const [stack_fork, branch] = stack_info;
-                    const stack = branch.inner as NodeStack;
-
                     const placement = { auto: 0 };
-
-                    focused.ignore_detach = true;
-                    at.detach_window(ext, focused.entity);
-
-                    at.forest.on_attach(stack_fork.entity, focused.entity);
-                    at.update_stack(ext, stack);
-
-                    at.tile(ext, stack_fork, stack_fork.area);
 
                     focused.ignore_detach = true;
                     at.detach_window(ext, focused.entity);

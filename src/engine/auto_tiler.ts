@@ -96,7 +96,14 @@ export class AutoTiler {
         (b_win.meta.get_compositor_private() as any)?.show();
 
         this.tile(ext, a_fork, a_fork.area);
-        this.tile(ext, b_fork, b_fork.area);
+        const same_tree =
+            a_fork === b_fork ||
+            (typeof Meta.Window.prototype.get_min_size === 'function' &&
+                a_fork.monitor === b_fork.monitor &&
+                a_fork.workspace === b_fork.workspace);
+        if (!same_tree) {
+            this.tile(ext, b_fork, b_fork.area);
+        }
     }
 
     update_toplevel(ext: Ext, fork: Fork, monitor: number, smart_gaps: boolean) {
@@ -211,9 +218,7 @@ export class AutoTiler {
                     }
                 }
                 onto ??= this.forest.largest_window_on(ext, toplevel);
-            } else if (Array.from(ext.windows.values()).some(
-                w => this.attached.contains(w.entity) && on_target_tree(w)
-            )) {
+            } else if (this.forest.has_windows_on(ext, toplevel)) {
                 let focus = ext.focus_window();
 
                 if (focus && focus.entity === win.entity) {
@@ -377,6 +382,11 @@ export class AutoTiler {
         return fork;
     }
 
+    has_windows_on_workspace(ext: Ext, monitor: number, workspace: number): boolean {
+        const toplevel = this.forest.find_toplevel([monitor, workspace]);
+        return toplevel ? this.forest.has_windows_on(ext, toplevel) : false;
+    }
+
     largest_on_workspace(ext: Ext, monitor: number, workspace: number): null | ShellWindow {
         const workspace_id: [number, number] = [monitor, workspace];
         const toplevel = this.forest.find_toplevel(workspace_id);
@@ -425,7 +435,7 @@ export class AutoTiler {
         const fork = this.get_parent_fork(win.entity);
         if (!fork) return;
 
-        const windowless = this.largest_on_workspace(ext, monitor, tree_ws) === null;
+        const windowless = !this.has_windows_on_workspace(ext, monitor, tree_ws);
 
         // If it appears to not be attaching to anything, assume we are attaching to its sibling
         if (attach_to === null) {
@@ -509,17 +519,14 @@ export class AutoTiler {
                     ext.tiler.move_from_stack(ext, stack, win, direction, true);
                     return true;
                 } else if (attach_to.stack !== null) {
-                    const onto_stack = ext.auto_tiler?.find_stack(attach_to.entity);
-                    if (onto_stack) {
-                        if (is_sibling && win.stack === null) {
-                            swap(placement.orientation, direction);
-                            return true;
-                        } else {
-                            ext.tiler.move_alongside_stack(ext, onto_stack, win, direction);
-                        }
-
+                    if (is_sibling && win.stack === null) {
+                        swap(placement.orientation, direction);
                         return true;
+                    } else {
+                        ext.tiler.move_alongside_stack(ext, stack, win, direction);
                     }
+
+                    return true;
                 }
             } else if (is_sibling && win.stack === null) {
                 swap(placement.orientation, direction);
@@ -642,13 +649,12 @@ export class AutoTiler {
     }
 
     unstack(ext: Ext, fork: Fork, win: ShellWindow, toggled: boolean = false) {
-        const stack_toggle = (fork: Fork, branch: node.Node) => {
+        const stack_toggle = (_fork: Fork, branch: node.Node) => {
             // If the stack contains 1 item, unstack it
             const stack = branch.inner as node.NodeStack;
             if (stack.entities.length === 1) {
                 win.stack = null;
                 this.forest.stacks.remove(stack.idx)?.destroy();
-                fork.measure(this.forest, ext, fork.area, this.forest.on_record());
                 return node.Node.window(win.entity);
             }
 
@@ -659,7 +665,6 @@ export class AutoTiler {
             // Assign left window as stack.
             win.stack = this.forest.stacks.insert(new Stack(ext, win.entity, fork.workspace, fork.monitor));
             fork.left = node.Node.stacked(win.entity, win.stack);
-            fork.measure(this.forest, ext, fork.area, this.forest.on_record());
         } else if (fork.left.is_in_stack(win.entity)) {
             const node = stack_toggle(fork, fork.left);
             if (node) {
@@ -681,7 +686,6 @@ export class AutoTiler {
             // Assign right window as stack
             win.stack = this.forest.stacks.insert(new Stack(ext, win.entity, fork.workspace, fork.monitor));
             fork.right = node.Node.stacked(win.entity, win.stack);
-            fork.measure(this.forest, ext, fork.area, this.forest.on_record());
         } else if (fork.right?.is_in_stack(win.entity)) {
             const node = stack_toggle(fork, fork.right);
             if (node) fork.right = node;
@@ -721,6 +725,16 @@ export class AutoTiler {
         if (stack.rect) {
             const container = this.forest.stacks.get(stack.idx);
             if (container) {
+                if (container.matches_entities(stack.entities)) {
+                    for (const entity of stack.entities) {
+                        const window = ext.windows.get(entity);
+                        if (window) window.stack = stack.idx;
+                    }
+                    container.update_positions(stack.rect);
+                    container.auto_activate();
+                    return;
+                }
+
                 container.clear();
 
                 // Collect names of each entity in the stack
@@ -728,7 +742,7 @@ export class AutoTiler {
                     const window = ext.windows.get(entity);
                     if (window) {
                         window.stack = stack.idx;
-                        container.add(window);
+                        container.add(window, true);
                     }
                 }
 
@@ -809,8 +823,14 @@ export class AutoTiler {
         for (const child of this.forest.iter(fork_entity, NodeKind.FORK)) {
             const child_fork = this.forest.forks.get((child.inner as node.NodeFork).entity);
             if (child_fork) {
+                const prev_orientation = child_fork.orientation;
                 child_fork.rebalance_orientation();
-                this.forest.measure(ext, child_fork, child_fork.area);
+                if (
+                    child_fork.orientation !== prev_orientation &&
+                    (child_fork.left.inner.kind === NodeKind.FORK || child_fork.right?.inner.kind === NodeKind.FORK)
+                ) {
+                    this.forest.measure(ext, child_fork, child_fork.area);
+                }
             } else {
                 log.error(`toggle_orientation: Fork(${(child.inner as node.NodeFork).entity}) does not exist to have its orientation toggled`);
             }
@@ -826,6 +846,7 @@ export class AutoTiler {
 export function cursor_placement(ext: Ext, area: Rectangular, cursor: Rectangular): null | MoveByCursor {
     const { LEFT, RIGHT, TOP, BOTTOM } = geom.Side;
     const { HORIZONTAL, VERTICAL } = lib.Orientation;
+    const stack_with_mouse = ext.settings.stacking_with_mouse();
 
     // Detect if cursor is in the center replace/swap zone (middle 40% area)
     const center_pct = 0.40;
@@ -835,13 +856,13 @@ export function cursor_placement(ext: Ext, area: Rectangular, cursor: Rectangula
     const cy = area.y + (area.height - ch) / 2;
 
     if (
-        ext.settings.stacking_with_mouse() &&
+        stack_with_mouse &&
         cursor.x >= cx && cursor.x <= cx + cw && cursor.y >= cy && cursor.y <= cy + ch
     ) {
         return { orientation: HORIZONTAL, swap: false, replace: true };
     }
 
-    const [, side] = geom.nearest_side(ext, [cursor.x, cursor.y], area);
+    const [, side] = geom.nearest_side(ext, [cursor.x, cursor.y], area, stack_with_mouse);
 
     const res: null | [lib.Orientation, boolean] =
         side === LEFT

@@ -236,9 +236,18 @@ export class Node {
                     }
                 }
             }
+        } else if (this.inner.kind === NodeKind.WINDOW) {
+            const meta = ext.windows.get(this.inner.entity)?.meta;
+            if (meta) {
+                const [known, width, height] = meta.get_min_size();
+                if (known) {
+                    const frame = meta.client_rect_to_frame_rect(new Mtk.Rectangle({ x: 0, y: 0, width, height }));
+                    minimum.width = Math.max(minimum.width, frame.width);
+                    minimum.height = Math.max(minimum.height, frame.height);
+                }
+            }
         } else {
-            const entities = this.inner.kind === NodeKind.STACK ? this.inner.entities : [this.inner.entity];
-            for (const entity of entities) {
+            for (const entity of this.inner.entities) {
                 const meta = ext.windows.get(entity)?.meta;
                 if (!meta) continue;
                 const [known, width, height] = meta.get_min_size();
@@ -247,7 +256,7 @@ export class Node {
                 minimum.width = Math.max(minimum.width, frame.width);
                 minimum.height = Math.max(minimum.height, frame.height);
             }
-            if (this.inner.kind === NodeKind.STACK) minimum.height += TAB_HEIGHT * ext.dpi;
+            minimum.height += TAB_HEIGHT * ext.dpi;
         }
         cached.set(this, minimum);
         return minimum;

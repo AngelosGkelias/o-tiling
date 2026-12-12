@@ -243,10 +243,10 @@ export class WorkspaceSwitcherStyle {
                 this._origMaxThumbnailScale = thumbnailsBox._maxThumbnailScale ?? null;
             }
 
-            thumbnailsBox._maxThumbnailScale = scale;
-
-            thumbnailsBox.queue_relayout();
-            thumbnailsBox.get_parent().queue_relayout();
+            if (thumbnailsBox._maxThumbnailScale !== scale) {
+                thumbnailsBox._maxThumbnailScale = scale;
+                thumbnailsBox.queue_relayout();
+            }
         } catch (e) {
             log.warn(`WorkspaceSwitcherStyle: failed to set thumbnail scale: ${e}`);
         }

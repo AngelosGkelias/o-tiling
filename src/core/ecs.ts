@@ -31,38 +31,36 @@ export function entity_new(pos: number, gen: number): Entity {
 /// assigned component is stale on component lookup.
 export class Storage<T> {
     private store: Array<[number, T] | null>;
+    private count: number = 0;
 
     constructor() {
         this.store = [];
     }
 
-    /// Private method for iterating across allocated slots
-    *_iter(): IterableIterator<[number, [number, T]]> {
-        let idx = 0;
-        for (const slot of this.store) {
-            if (slot) yield [idx, slot];
-            idx += 1;
-        }
-    }
-
     /// Iterates across each stored component, and their entities
     *iter(): IterableIterator<[Entity, T]> {
-        for (const [idx, [gen, value]] of this._iter()) {
-            yield [entity_new(idx, gen), value];
+        const store = this.store;
+        for (let idx = 0; idx < store.length; idx++) {
+            const slot = store[idx];
+            if (slot) yield [entity_new(idx, slot[0]), slot[1]];
         }
     }
 
     /// Finds values with the matching component
     *find(func: (value: T) => boolean): IterableIterator<Entity> {
-        for (const [idx, [gen, value]] of this._iter()) {
-            if (func(value)) yield entity_new(idx, gen);
+        const store = this.store;
+        for (let idx = 0; idx < store.length; idx++) {
+            const slot = store[idx];
+            if (slot && func(slot[1])) yield entity_new(idx, slot[0]);
         }
     }
 
     /// Iterates across each stored component
     *values(): IterableIterator<T> {
-        for (const [, [, value]] of this._iter()) {
-            yield value;
+        const store = this.store;
+        for (let idx = 0; idx < store.length; idx++) {
+            const slot = store[idx];
+            if (slot) yield slot[1];
         }
     }
 
@@ -94,18 +92,19 @@ export class Storage<T> {
     insert(entity: Entity, component: T) {
         const [id, gen] = entity;
 
-        const length = this.store.length;
-        if (length >= id) {
-            this.store.fill(null, length, id);
+        for (let i = this.store.length; i < id; i++) {
+            this.store.push(null);
         }
 
+        if (!this.store[id]) {
+            this.count += 1;
+        }
         this.store[id] = [gen, component];
     }
 
     /** Check if the storage is empty */
     is_empty(): boolean {
-        for (const slot of this.store) if (slot) return false;
-        return true;
+        return this.count === 0;
     }
 
     /// Removes the component for this entity, if it exists
@@ -113,6 +112,7 @@ export class Storage<T> {
         const comp = this.get(entity);
         if (comp !== null) {
             this.store[entity[0]] = null;
+            this.count -= 1;
         }
         return comp;
     }

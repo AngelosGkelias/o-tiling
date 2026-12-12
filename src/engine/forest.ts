@@ -148,8 +148,13 @@ export class Forest extends Ecs.World {
 
         this.requested.clear();
 
-        for (const [stack] of this.stack_updates.splice(0)) {
-            ext.auto_tiler?.update_stack(ext, stack);
+        if (this.stack_updates.length > 0) {
+            const seen = new Set<number>();
+            for (const [stack] of this.stack_updates.splice(0)) {
+                if (seen.has(stack.idx)) continue;
+                seen.add(stack.idx);
+                ext.auto_tiler?.update_stack(ext, stack);
+            }
         }
     }
 
@@ -352,7 +357,7 @@ export class Forest extends Ecs.World {
 
         const right_node = Node.Node.window(new_entity);
 
-        for (const [entity, fork] of this.forks.iter()) {
+        const try_attach = (entity: Entity, fork: Fork.Fork): [Entity, Fork.Fork] | null => {
             if (fork.left.is_window(onto_entity)) {
                 if (fork.right) {
                     return fork_and_place_on_left(entity, fork);
@@ -378,6 +383,21 @@ export class Forest extends Ecs.World {
                     return this.attach_stack(ext, stack, fork, new_entity, stack_from_left);
                 }
             }
+            return null;
+        };
+
+        const hint_entity = ext.auto_tiler?.attached.get(onto_entity);
+        if (hint_entity) {
+            const hint_fork = this.forks.get(hint_entity);
+            if (hint_fork) {
+                const res = try_attach(hint_entity, hint_fork);
+                if (res) return res;
+            }
+        }
+
+        for (const [entity, fork] of this.forks.iter()) {
+            const res = try_attach(entity, fork);
+            if (res) return res;
         }
 
         return null;
@@ -632,6 +652,20 @@ export class Forest extends Ecs.World {
 
             fork = forks.pop();
         }
+    }
+
+    /** Fast check for whether any live window exists in a toplevel tree (avoids is_tilable/rect work). */
+    has_windows_on(ext: Ext, entity: Entity): boolean {
+        for (const node of this.iter(entity)) {
+            if (node.inner.kind === 2) {
+                if (ext.windows.get(node.inner.entity)) return true;
+            } else if (node.inner.kind === 3) {
+                for (const win_entity of node.inner.entities) {
+                    if (ext.windows.get(win_entity)) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** Finds the largest tilable window on a monitor + workspace. */

@@ -91,7 +91,10 @@ export class WindowAnimationManager {
     private _animating: Map<any, EffectKind> = new Map();
     private readonly _moving = new Set<Clutter.Actor>();
     private _killEffectsId = 0;
+    private _enabled = false;
+    private _trackedWindows: Map<any, any> = new Map();
     private _dimmers: Map<any, WindowDimmer> = new Map();
+    private _dimmerDestroyIds: Map<any, number> = new Map();
     private _dimmedWindows: Set<any> = new Set();
 
     constructor(style: WindowAnimationStyle = 'default', duration: number = 300) {
@@ -105,6 +108,7 @@ export class WindowAnimationManager {
     }
 
     enable(): void {
+        this._enabled = true;
         const wm = Main.wm as any;
         const shellwm = wm._shellwm;
 
@@ -137,7 +141,9 @@ export class WindowAnimationManager {
                 return manager._origMapWindow!.call(this, shellwm2, actor);
 
             actor._windowType = actor.meta_window.get_window_type();
+            manager._trackedWindows.set(actor.meta_window, actor);
             actor.meta_window.connectObject('notify::window-type', () => {
+                if (!manager._enabled) return;
                 const type = actor.meta_window.get_window_type();
                 if (type === actor._windowType) return;
                 if (type === Meta.WindowType.MODAL_DIALOG ||
@@ -148,6 +154,8 @@ export class WindowAnimationManager {
                 actor._windowType = type;
             }, actor);
             actor.meta_window.connectObject('unmanaged', (window: any) => {
+                manager._trackedWindows.delete(window);
+                if (!manager._enabled) return;
                 const parent = window.get_transient_for();
                 if (parent) manager._checkDimming(parent);
             }, actor);
@@ -192,6 +200,7 @@ export class WindowAnimationManager {
 
             const window = actor.meta_window;
             window.disconnectObject(actor);
+            manager._trackedWindows.delete(window);
 
             if (!manager._shouldAnimate(actor)) {
                 shellwm2.completed_destroy(actor);
@@ -267,7 +276,13 @@ export class WindowAnimationManager {
     }
 
     disable(): void {
+        this._enabled = false;
         const wm = Main.wm as any;
+
+        for (const [window, actor] of this._trackedWindows) {
+            window.disconnectObject(actor);
+        }
+        this._trackedWindows.clear();
 
         for (const actor of this._moving) this._finishMove(actor);
 
@@ -302,6 +317,10 @@ export class WindowAnimationManager {
             this._killEffectsId = 0;
         }
 
+        for (const [actor, id] of this._dimmerDestroyIds) {
+            actor.disconnect(id);
+        }
+        this._dimmerDestroyIds.clear();
         for (const dimmer of this._dimmers.values()) dimmer.destroy();
         this._dimmers.clear();
         this._dimmedWindows.clear();
@@ -370,7 +389,13 @@ export class WindowAnimationManager {
         if (!dimmer) {
             dimmer = new WindowDimmer(actor);
             this._dimmers.set(actor, dimmer);
-            actor.connect('destroy', () => this._dimmers.delete(actor));
+            const destroyId = actor.connect('destroy', () => {
+                this._dimmerDestroyIds.delete(actor);
+                this._dimmers.delete(actor);
+                if (actor.meta_window) this._dimmedWindows.delete(actor.meta_window);
+                dimmer!.destroy();
+            });
+            this._dimmerDestroyIds.set(actor, destroyId);
         }
         return dimmer;
     }

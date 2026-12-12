@@ -181,7 +181,7 @@ export class Indicator {
             }
 
 
-            if (this.presets_item) {
+            if (this.presets_item && this.button.menu?.isOpen) {
                 const count = preset_windows(ext, workspace, monitor).length;
                 this.presets_item.setSensitive(count >= 2 && count <= 6);
             }
@@ -469,6 +469,7 @@ export class WorkspaceNumberIndicator {
     private _settingsSignals: number[] = [];
     private _lastScrollTime = 0;
     private _lastSignature = '';
+    private _updateIdleId: number = 0;
 
     constructor(ext: any) {
         this._ext = ext;
@@ -505,8 +506,8 @@ export class WorkspaceNumberIndicator {
         const display = (global as any).display;
         if (display?.connectObject) {
             display.connectObject(
-                'window-created', () => this._update(),
-                'restacked',      () => this._update(),
+                'window-created', () => this._scheduleUpdate(),
+                'restacked',      () => this._scheduleUpdate(),
                 this
             );
         }
@@ -607,34 +608,68 @@ export class WorkspaceNumberIndicator {
         }
     }
 
+    private _scheduleUpdate(): void {
+        if (this._updateIdleId !== 0) return;
+        this._updateIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._updateIdleId = 0;
+            this._update();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    private _applyButtonAppearance(btn: any, cls: string, style: string): void {
+        if (btn._otClass !== cls) {
+            btn._otClass = cls;
+            btn.style_class = cls;
+        }
+        if (btn._otStyle !== style) {
+            btn._otStyle = style;
+            btn.style = style;
+        }
+    }
+
     /** Fingerprint of everything the indicator renders, used to skip redundant updates. */
-    private _signature(style: string): string {
+    private _computeState(style: string): {
+        signature: string;
+        total: number;
+        current: number;
+        occupied: boolean[];
+        activeStyle: string;
+        showEmpty: boolean;
+        showOccupied: boolean;
+        hintColor: string;
+        radius: number;
+    } {
         const wm = (global as any).workspace_manager;
         const total: number = wm.get_n_workspaces();
+        const current: number = wm.get_active_workspace_index();
         const s = this._ext.settings;
+        const activeStyle = s.workspace_indicator_active_style();
+        const showEmpty = s.workspace_indicator_show_empty();
+        const showOccupied = s.workspace_indicator_show_occupied();
+        const hintColor = s.hint_color_rgba();
+        const radius = s.workspace_indicator_border_radius();
 
         // Index mode shows only "current / total", so occupancy never affects it.
-        let occupancy = '';
+        const occupied: boolean[] = new Array(total);
+        let occStr = '';
         if (style !== 'index') {
             for (let i = 0; i < total; i++) {
-                occupancy += isWorkspaceOccupied(wm.get_workspace_by_index(i)) ? '1' : '0';
+                const occ = isWorkspaceOccupied(wm.get_workspace_by_index(i));
+                occupied[i] = occ;
+                occStr += occ ? '1' : '0';
             }
         }
 
-        return [
-            style,
-            total,
-            wm.get_active_workspace_index(),
-            occupancy,
-            s.workspace_indicator_active_style(),
-            s.workspace_indicator_show_empty() ? '1' : '0',
-            s.workspace_indicator_show_occupied() ? '1' : '0',
-            s.hint_color_rgba(),
-            s.workspace_indicator_border_radius(),
-        ].join('|');
+        const signature = `${style}|${total}|${current}|${occStr}|${activeStyle}|${showEmpty ? '1' : '0'}|${showOccupied ? '1' : '0'}|${hintColor}|${radius}`;
+        return { signature, total, current, occupied, activeStyle, showEmpty, showOccupied, hintColor, radius };
     }
 
     private _rebuild(): void {
+        if (this._updateIdleId !== 0) {
+            GLib.source_remove(this._updateIdleId);
+            this._updateIdleId = 0;
+        }
         for (const btn of this._wsBtns) {
             this._box.remove_child(btn);
             btn.destroy();
@@ -642,22 +677,18 @@ export class WorkspaceNumberIndicator {
         this._wsBtns = [];
         this._indexLabel = null;
 
-        const wm = (global as any).workspace_manager;
-        const total: number = wm.get_n_workspaces();
-        const current: number = wm.get_active_workspace_index();
-        const hintColor: string = this._ext.settings.hint_color_rgba();
-        const radius: number = this._ext.settings.workspace_indicator_border_radius();
+        const style: string = this._ext.settings.workspace_indicator_style();
+        const state = this._computeState(style);
+        const { total, current, occupied, activeStyle, showEmpty, showOccupied, hintColor, radius } = state;
+        this._lastSignature = state.signature;
 
         if (this._ovBtn) {
-            this._ovBtn.style = `border-radius: ${radius}px;`;
+            const ovStyle = `border-radius: ${radius}px;`;
+            if ((this._ovBtn as any)._otStyle !== ovStyle) {
+                (this._ovBtn as any)._otStyle = ovStyle;
+                this._ovBtn.style = ovStyle;
+            }
         }
-
-        const style: string = this._ext.settings.workspace_indicator_style();
-        const activeStyle: string = this._ext.settings.workspace_indicator_active_style();
-        const showEmpty: boolean = this._ext.settings.workspace_indicator_show_empty();
-        const showOccupied: boolean = this._ext.settings.workspace_indicator_show_occupied();
-
-        this._lastSignature = this._signature(style);
 
         const customLabelsStr: string = this._ext.settings.workspace_indicator_custom_labels().trim();
         const customLabels = customLabelsStr ? customLabelsStr.split(',').map(s => s.trim()) : [];
@@ -668,18 +699,17 @@ export class WorkspaceNumberIndicator {
                 y_align: Clutter.ActorAlign.CENTER,
             });
             const btn = new St.Button({
-                style_class: 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active',
                 child: label,
                 accessible_name: _('Workspace %d of %d').format(current + 1, total),
                 y_align: Clutter.ActorAlign.CENTER,
             });
-            if (activeStyle === 'pill') {
-                btn.add_style_class_name('o-tiling-ws-btn-active-pill');
-                btn.style = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
-            } else {
-                btn.add_style_class_name('o-tiling-ws-btn-active-outline');
-                btn.style = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
-            }
+            const cls = activeStyle === 'pill'
+                ? 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-pill'
+                : 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-outline';
+            const btnStyle = activeStyle === 'pill'
+                ? `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`
+                : `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
+            this._applyButtonAppearance(btn, cls, btnStyle);
             btn.connect('clicked', () => {
                 if (Main.overview.visible) {
                     Main.overview.hide();
@@ -694,35 +724,32 @@ export class WorkspaceNumberIndicator {
         }
 
         if (style === 'dots') {
+            const dotRadius = Math.min(radius, 9);
             for (let i = 0; i < total; i++) {
                 const idx = i;
-                const ws = wm.get_workspace_by_index(idx);
-                const occupied = isWorkspaceOccupied(ws);
-
-                if (!showEmpty && !occupied && idx !== current) {
-                    continue;
-                }
+                const occ = occupied[idx];
 
                 const btn = new St.Button({
-                    style_class: 'o-tiling-ws-dot',
                     accessible_name: _('Workspace %d').format(idx + 1),
                     y_align: Clutter.ActorAlign.CENTER,
+                    visible: showEmpty || occ || idx === current,
                 });
 
+                let cls: string;
+                let btnStyle: string;
                 if (idx === current) {
-                    btn.add_style_class_name('o-tiling-ws-dot-active');
-                    if (activeStyle === 'pill') {
-                        btn.style = `min-width: 26px; background-color: ${hintColor}; border-radius: ${radius}px;`;
-                    } else {
-                        btn.style = `min-width: 26px; box-shadow: inset 0 0 0 1.5px ${hintColor}; background-color: rgba(255, 255, 255, 0.2); border-radius: ${radius}px;`;
-                    }
-                } else if (occupied && showOccupied) {
-                    btn.add_style_class_name('o-tiling-ws-dot-occupied');
-                    btn.style = `border-radius: ${Math.min(radius, 9)}px;`;
+                    cls = 'o-tiling-ws-dot o-tiling-ws-dot-active';
+                    btnStyle = activeStyle === 'pill'
+                        ? `min-width: 26px; background-color: ${hintColor}; border-radius: ${radius}px;`
+                        : `min-width: 26px; box-shadow: inset 0 0 0 1.5px ${hintColor}; background-color: rgba(255, 255, 255, 0.2); border-radius: ${radius}px;`;
+                } else if (occ && showOccupied) {
+                    cls = 'o-tiling-ws-dot o-tiling-ws-dot-occupied';
+                    btnStyle = `border-radius: ${dotRadius}px;`;
                 } else {
-                    btn.add_style_class_name('o-tiling-ws-dot-empty');
-                    btn.style = `border-radius: ${Math.min(radius, 9)}px;`;
+                    cls = 'o-tiling-ws-dot o-tiling-ws-dot-empty';
+                    btnStyle = `border-radius: ${dotRadius}px;`;
                 }
+                this._applyButtonAppearance(btn, cls, btnStyle);
 
                 btn.connect('clicked', () => {
                     const targetWs = (global as any).workspace_manager.get_workspace_by_index(idx);
@@ -737,12 +764,7 @@ export class WorkspaceNumberIndicator {
 
         for (let i = 0; i < total; i++) {
             const idx = i;
-            const ws = wm.get_workspace_by_index(idx);
-            const occupied = isWorkspaceOccupied(ws);
-
-            if (!showEmpty && !occupied && idx !== current) {
-                continue;
-            }
+            const occ = occupied[idx];
 
             let text: string;
             if (customLabels[idx] !== undefined && customLabels[idx].length > 0) {
@@ -758,28 +780,30 @@ export class WorkspaceNumberIndicator {
                 y_align: Clutter.ActorAlign.CENTER,
             });
             const btn = new St.Button({
-                style_class: 'o-tiling-ws-btn',
                 child: label,
                 accessible_name: _('Workspace %d').format(idx + 1),
                 y_align: Clutter.ActorAlign.CENTER,
+                visible: showEmpty || occ || idx === current,
             });
 
+            let cls: string;
+            let btnStyle: string;
             if (idx === current) {
-                btn.add_style_class_name('o-tiling-ws-btn-active');
                 if (activeStyle === 'pill') {
-                    btn.add_style_class_name('o-tiling-ws-btn-active-pill');
-                    btn.style = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
+                    cls = 'o-tiling-ws-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-pill';
+                    btnStyle = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
                 } else {
-                    btn.add_style_class_name('o-tiling-ws-btn-active-outline');
-                    btn.style = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
+                    cls = 'o-tiling-ws-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-outline';
+                    btnStyle = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
                 }
-            } else if (occupied && showOccupied) {
-                btn.add_style_class_name('o-tiling-ws-btn-occupied');
-                btn.style = `border-radius: ${radius}px;`;
+            } else if (occ && showOccupied) {
+                cls = 'o-tiling-ws-btn o-tiling-ws-btn-occupied';
+                btnStyle = `border-radius: ${radius}px;`;
             } else {
-                btn.add_style_class_name('o-tiling-ws-btn-empty');
-                btn.style = `border-radius: ${radius}px;`;
+                cls = 'o-tiling-ws-btn o-tiling-ws-btn-empty';
+                btnStyle = `border-radius: ${radius}px;`;
             }
+            this._applyButtonAppearance(btn, cls, btnStyle);
 
             btn.connect('clicked', () => {
                 const targetWs = (global as any).workspace_manager.get_workspace_by_index(idx);
@@ -792,27 +816,27 @@ export class WorkspaceNumberIndicator {
     }
 
     private _update(): void {
+        if (this._updateIdleId !== 0) {
+            GLib.source_remove(this._updateIdleId);
+            this._updateIdleId = 0;
+        }
         const style: string = this._ext.settings.workspace_indicator_style();
 
         // `restacked` fires on nearly every focus change, so do nothing at all
         // unless something the indicator actually draws has changed.
-        const signature = this._signature(style);
-        if (signature === this._lastSignature) return;
-        this._lastSignature = signature;
+        const state = this._computeState(style);
+        if (state.signature === this._lastSignature) return;
+        this._lastSignature = state.signature;
 
-        const wm = (global as any).workspace_manager;
-        const total: number = wm.get_n_workspaces();
-        const current: number = wm.get_active_workspace_index();
-        const hintColor: string = this._ext.settings.hint_color_rgba();
-        const radius: number = this._ext.settings.workspace_indicator_border_radius();
+        const { total, current, occupied, activeStyle, showEmpty, showOccupied, hintColor, radius } = state;
 
         if (this._ovBtn) {
-            this._ovBtn.style = `border-radius: ${radius}px;`;
+            const ovStyle = `border-radius: ${radius}px;`;
+            if ((this._ovBtn as any)._otStyle !== ovStyle) {
+                (this._ovBtn as any)._otStyle = ovStyle;
+                this._ovBtn.style = ovStyle;
+            }
         }
-
-        const activeStyle: string = this._ext.settings.workspace_indicator_active_style();
-        const showEmpty: boolean = this._ext.settings.workspace_indicator_show_empty();
-        const showOccupied: boolean = this._ext.settings.workspace_indicator_show_occupied();
 
         if (style === 'index') {
             const btn = this._wsBtns[0];
@@ -822,21 +846,13 @@ export class WorkspaceNumberIndicator {
             }
             this._indexLabel.text = `${current + 1} / ${total}`;
             btn.accessible_name = _('Workspace %d of %d').format(current + 1, total);
-            if (activeStyle === 'pill') {
-                btn.remove_style_class_name('o-tiling-ws-btn-active-outline');
-                btn.add_style_class_name('o-tiling-ws-btn-active-pill');
-                btn.style = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
-            } else {
-                btn.remove_style_class_name('o-tiling-ws-btn-active-pill');
-                btn.add_style_class_name('o-tiling-ws-btn-active-outline');
-                btn.style = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
-            }
-            return;
-        }
-
-        // Hiding empty workspaces changes which buttons exist at all
-        if (!showEmpty) {
-            this._rebuild();
+            const cls = activeStyle === 'pill'
+                ? 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-pill'
+                : 'o-tiling-ws-btn o-tiling-ws-index-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-outline';
+            const btnStyle = activeStyle === 'pill'
+                ? `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`
+                : `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
+            this._applyButtonAppearance(btn, cls, btnStyle);
             return;
         }
 
@@ -847,68 +863,66 @@ export class WorkspaceNumberIndicator {
         }
 
         if (style === 'dots') {
-            for (let i = 0; i < this._wsBtns.length; i++) {
+            const dotRadius = Math.min(radius, 9);
+            const inactiveStyle = `border-radius: ${dotRadius}px;`;
+            for (let i = 0; i < total; i++) {
                 const btn = this._wsBtns[i];
-                const idx = i;
-                const ws = wm.get_workspace_by_index(idx);
-                const occupied = isWorkspaceOccupied(ws);
+                const occ = occupied[i];
+                const visible = showEmpty || occ || i === current;
+                if (btn.visible !== visible) btn.visible = visible;
+                if (!visible) continue;
 
-                btn.remove_style_class_name('o-tiling-ws-dot-active');
-                btn.remove_style_class_name('o-tiling-ws-dot-occupied');
-                btn.remove_style_class_name('o-tiling-ws-dot-empty');
-
-                if (idx === current) {
-                    btn.add_style_class_name('o-tiling-ws-dot-active');
-                    if (activeStyle === 'pill') {
-                        btn.style = `min-width: 26px; background-color: ${hintColor}; border-radius: ${radius}px;`;
-                    } else {
-                        btn.style = `min-width: 26px; box-shadow: inset 0 0 0 1.5px ${hintColor}; background-color: rgba(255, 255, 255, 0.2); border-radius: ${radius}px;`;
-                    }
+                let cls: string;
+                let btnStyle: string;
+                if (i === current) {
+                    cls = 'o-tiling-ws-dot o-tiling-ws-dot-active';
+                    btnStyle = activeStyle === 'pill'
+                        ? `min-width: 26px; background-color: ${hintColor}; border-radius: ${radius}px;`
+                        : `min-width: 26px; box-shadow: inset 0 0 0 1.5px ${hintColor}; background-color: rgba(255, 255, 255, 0.2); border-radius: ${radius}px;`;
                 } else {
-                    btn.style = `border-radius: ${Math.min(radius, 9)}px;`;
-                    if (occupied && showOccupied) {
-                        btn.add_style_class_name('o-tiling-ws-dot-occupied');
-                    } else {
-                        btn.add_style_class_name('o-tiling-ws-dot-empty');
-                    }
+                    cls = occ && showOccupied
+                        ? 'o-tiling-ws-dot o-tiling-ws-dot-occupied'
+                        : 'o-tiling-ws-dot o-tiling-ws-dot-empty';
+                    btnStyle = inactiveStyle;
                 }
+                this._applyButtonAppearance(btn, cls, btnStyle);
             }
             return;
         }
 
-        for (let i = 0; i < this._wsBtns.length; i++) {
+        const inactiveStyle = `border-radius: ${radius}px;`;
+        for (let i = 0; i < total; i++) {
             const btn = this._wsBtns[i];
-            const idx = i;
-            const ws = wm.get_workspace_by_index(idx);
-            const occupied = isWorkspaceOccupied(ws);
+            const occ = occupied[i];
+            const visible = showEmpty || occ || i === current;
+            if (btn.visible !== visible) btn.visible = visible;
+            if (!visible) continue;
 
-            btn.remove_style_class_name('o-tiling-ws-btn-active');
-            btn.remove_style_class_name('o-tiling-ws-btn-active-pill');
-            btn.remove_style_class_name('o-tiling-ws-btn-active-outline');
-            btn.remove_style_class_name('o-tiling-ws-btn-occupied');
-            btn.remove_style_class_name('o-tiling-ws-btn-empty');
-
-            if (idx === current) {
-                btn.add_style_class_name('o-tiling-ws-btn-active');
+            let cls: string;
+            let btnStyle: string;
+            if (i === current) {
                 if (activeStyle === 'pill') {
-                    btn.add_style_class_name('o-tiling-ws-btn-active-pill');
-                    btn.style = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
+                    cls = 'o-tiling-ws-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-pill';
+                    btnStyle = `background-color: ${hintColor}; color: #ffffff; border-radius: ${radius}px;`;
                 } else {
-                    btn.add_style_class_name('o-tiling-ws-btn-active-outline');
-                    btn.style = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
+                    cls = 'o-tiling-ws-btn o-tiling-ws-btn-active o-tiling-ws-btn-active-outline';
+                    btnStyle = `box-shadow: inset 0 0 0 1.5px ${hintColor}; color: ${hintColor}; border-radius: ${radius}px;`;
                 }
             } else {
-                btn.style = `border-radius: ${radius}px;`;
-                if (occupied && showOccupied) {
-                    btn.add_style_class_name('o-tiling-ws-btn-occupied');
-                } else {
-                    btn.add_style_class_name('o-tiling-ws-btn-empty');
-                }
+                cls = occ && showOccupied
+                    ? 'o-tiling-ws-btn o-tiling-ws-btn-occupied'
+                    : 'o-tiling-ws-btn o-tiling-ws-btn-empty';
+                btnStyle = inactiveStyle;
             }
+            this._applyButtonAppearance(btn, cls, btnStyle);
         }
     }
 
     destroy(): void {
+        if (this._updateIdleId !== 0) {
+            GLib.source_remove(this._updateIdleId);
+            this._updateIdleId = 0;
+        }
         (global as any).workspace_manager?.disconnectObject(this);
         (global as any).display?.disconnectObject?.(this);
 

@@ -27,8 +27,12 @@ export class Arena<T> {
         return n;
     }
 
+    get size(): number {
+        return this.slots.length - this.unused.length;
+    }
+
     remove(n: number): null | T {
-        if (this.slots[n] === null) return null;
+        if (n < 0 || n >= this.slots.length || this.slots[n] === null) return null;
         const v = this.slots[n];
         this.slots[n] = null;
         this.unused.push(n);

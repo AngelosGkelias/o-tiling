@@ -68,16 +68,18 @@ export async function applyThemeConsistency(style: 'rounded' | 'sharp' = 'rounde
         GLib.mkdir_with_parents(gtk3Dir, 0o755);
 
         const updateCssFile = async (path: string, newCss: string) => {
-            let content = '';
-            if (GLib.file_test(path, GLib.FileTest.EXISTS)) {
+            let original = '';
+            const existed = GLib.file_test(path, GLib.FileTest.EXISTS);
+            if (existed) {
                 const read = await utils.read_to_string(path);
                 if (read.kind === result.ERR) {
                     log.warn(`Failed to read GTK CSS file for update at ${path}: ${read.value.format()}`);
                 } else {
-                    content = read.value;
+                    original = read.value;
                 }
             }
 
+            let content = original;
             const startIndex = content.indexOf(O_TILING_START);
             const endIndex   = content.indexOf(O_TILING_END);
 
@@ -85,8 +87,10 @@ export async function applyThemeConsistency(style: 'rounded' | 'sharp' = 'rounde
                 content = content.slice(0, startIndex) + content.slice(endIndex + O_TILING_END.length);
             }
 
-            content = content.trim() + '\n\n' + O_TILING_START + '\n' + newCss + '\n' + O_TILING_END + '\n';
-            const write = await utils.write_string(path, content.trimStart());
+            const next = (content.trim() + '\n\n' + O_TILING_START + '\n' + newCss + '\n' + O_TILING_END + '\n').trimStart();
+            if (existed && next === original) return;
+
+            const write = await utils.write_string(path, next);
             if (write.kind === result.ERR) {
                 log.warn(`Failed to write GTK CSS file at ${path}: ${write.value.format()}`);
             }

@@ -9,9 +9,14 @@ import { getGnomeShellCss } from './gnome_shell.js';
 export class ThemeConsistencyManager {
     private _file: Gio.File | null = null;
     private _currentStyle: 'rounded' | 'sharp' = 'rounded';
+    private _loadedCss: string | null = null;
 
     enable(style: 'rounded' | 'sharp' = 'rounded'): void {
-        if (this._file && this._currentStyle === style) return;
+        const css = getGnomeShellCss(style);
+        if (this._file && (this._currentStyle === style || this._loadedCss === css)) {
+            this._currentStyle = style;
+            return;
+        }
 
         if (this._file) {
             this.disable();
@@ -21,7 +26,6 @@ export class ThemeConsistencyManager {
         const path = `/tmp/o-tiling-theme-consistency-${GLib.get_monotonic_time()}.css`;
 
         try {
-            const css = getGnomeShellCss(style);
             GLib.file_set_contents(path, css);
             this._file = Gio.File.new_for_path(path);
             const theme = St.ThemeContext.get_for_stage(
@@ -30,6 +34,7 @@ export class ThemeConsistencyManager {
 
             if (theme) {
                 theme.load_stylesheet(this._file);
+                this._loadedCss = css;
                 log.info(`ThemeConsistencyManager: session CSS (${style}) injected`);
             } else {
                 if (this._file && this._file.query_exists(null)) {
@@ -78,6 +83,7 @@ export class ThemeConsistencyManager {
         }
 
         this._file = null;
+        this._loadedCss = null;
     }
 
     get isEnabled(): boolean {

@@ -161,6 +161,17 @@ export class WorkspaceAnimationManager {
             const minSnap = snapPoints.length ? Math.min(...snapPoints) : target;
             const maxSnap = snapPoints.length ? Math.max(...snapPoints) : target;
             const overshootTarget = Math.min(Math.max(target + delta * SWING_OVERSHOOT, minSnap), maxSnap);
+
+            // At workspace boundaries, overshoot clamps to target; run a single ease instead of stalling.
+            if (Math.abs(overshootTarget - target) < 1e-4) {
+                original.call(this, propertyName, target, {
+                    duration: params.duration,
+                    mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                    onComplete: params.onComplete,
+                });
+                return;
+            }
+
             const overshootDuration = Math.round(params.duration * SWING_OVERSHOOT_FRACTION);
             const settleDuration = params.duration - overshootDuration;
 
@@ -195,29 +206,26 @@ export class WorkspaceAnimationManager {
                 monitorGroup.insert_child_below(bgGroup, null);
 
                 const warm = warmManagers.get(monitorGroup.index);
-                if (warm) {
-                    const actor = warm.manager.backgroundActor;
-                    if (actor) {
-                        const clone = new Clutter.Clone({ source: actor, x_expand: true, y_expand: true });
-                        bgGroup.add_child(clone);
-                    }
+                const warmActor = warm?.manager?.backgroundActor;
+                if (warmActor) {
+                    const clone = new Clutter.Clone({ source: warmActor, x_expand: true, y_expand: true });
+                    bgGroup.add_child(clone);
+                } else {
+                    const freshManager = new Background.BackgroundManager({
+                        container: bgGroup,
+                        monitorIndex: monitorGroup.index,
+                        controlPosition: false,
+                    });
+                    monitorGroup._staticBgManager = freshManager;
+                    monitorGroup.connect('destroy', () => {
+                        if (monitorGroup._staticBgManager) {
+                            monitorGroup._staticBgManager.destroy();
+                            monitorGroup._staticBgManager = null;
+                        }
+                    });
                 }
-                const freshManager = new Background.BackgroundManager({
-                    container: bgGroup,
-                    monitorIndex: monitorGroup.index,
-                    controlPosition: false,
-                });
 
                 monitorGroup._staticBackground = bgGroup;
-
-                monitorGroup.connect('destroy', () => {
-                    if (monitorGroup._staticBgManager) {
-                        monitorGroup._staticBgManager.destroy();
-                        monitorGroup._staticBgManager = null;
-                    }
-                });
-
-                monitorGroup._staticBgManager = freshManager;
             }
         };
     }

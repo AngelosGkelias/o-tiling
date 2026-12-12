@@ -78,6 +78,7 @@ export class Keybindings {
 
     private cleared_system_bindings: Map<string, ClearedBinding[]> = new Map();
     private system_settings: Map<string, Gio.Settings> = new Map();
+    private system_strv_keys: Map<string, string[]> = new Map();
     private watchers: Map<string, number> = new Map();
 
     private get_system_settings(schema_id: string): Gio.Settings | null {
@@ -90,6 +91,48 @@ export class Keybindings {
         settings = new Gio.Settings({ schema_id });
         this.system_settings.set(schema_id, settings);
         return settings;
+    }
+
+    private get_system_strv_keys(schema_id: string, settings: Gio.Settings): string[] {
+        let keys = this.system_strv_keys.get(schema_id);
+        if (keys) return keys;
+
+        keys = [];
+        const schema = settings.settings_schema;
+        for (const key of schema.list_keys()) {
+            if (schema.get_key(key).get_value_type().dup_string() === 'as') {
+                keys.push(key);
+            }
+        }
+        this.system_strv_keys.set(schema_id, keys);
+        return keys;
+    }
+
+    private build_system_accelerator_index(): Map<string, Array<{ schema_id: string; settings: Gio.Settings; key: string }>> {
+        const index = new Map<string, Array<{ schema_id: string; settings: Gio.Settings; key: string }>>();
+
+        for (const schema_id of SYSTEM_KEYBINDING_SCHEMAS) {
+            const settings = this.get_system_settings(schema_id);
+            if (!settings) continue;
+
+            for (const key of this.get_system_strv_keys(schema_id, settings)) {
+                const current: string[] = settings.get_strv(key);
+                if (current.length === 0) continue;
+
+                for (const existing of current) {
+                    const norm = normalize_accelerator(existing);
+                    if (!norm) continue;
+                    let list = index.get(norm);
+                    if (!list) {
+                        list = [];
+                        index.set(norm, list);
+                    }
+                    list.push({ schema_id, settings, key });
+                }
+            }
+        }
+
+        return index;
     }
 
     // Persist cleared_system_bindings to gsettings so it survives shell restart.
@@ -134,46 +177,77 @@ export class Keybindings {
         if (persisted.size === 0) return;
 
         this.cleared_system_bindings = persisted;
-        for (const name of [...persisted.keys()]) this.restore_conflicts(name);
+        let changed = false;
+        for (const name of [...persisted.keys()]) {
+            if (this.restore_conflicts(name, false)) changed = true;
+        }
+        if (changed) this.persist_cleared_bindings();
     }
 
-    private resolve_conflicts(name: string, accelerators: string[]) {
+    private resolve_conflicts(
+        name: string,
+        accelerators: string[],
+        index?: Map<string, Array<{ schema_id: string; settings: Gio.Settings; key: string }>>,
+        persist: boolean = true,
+    ): boolean {
+        let changed = false;
+
         for (const accel of accelerators) {
             const target = normalize_accelerator(accel);
             if (!target) continue;
 
-            for (const schema_id of SYSTEM_KEYBINDING_SCHEMAS) {
-                const settings = this.get_system_settings(schema_id);
-                if (!settings) continue;
+            const candidates = index ? index.get(target) : undefined;
+            if (index && !candidates) continue;
 
-                for (const key of settings.settings_schema.list_keys()) {
-                    const schema_key = settings.settings_schema.get_key(key);
-                    if (schema_key.get_value_type().dup_string() !== 'as') continue;
+            const handle_key = (schema_id: string, settings: Gio.Settings, key: string) => {
+                const current: string[] = settings.get_strv(key);
+                if (current.length === 0) return;
 
-                    const current: string[] = settings.get_strv(key);
-                    if (current.length === 0) continue;
+                const remaining: string[] = [];
+                const removed: string[] = [];
+                for (const existing of current) {
+                    if (normalize_accelerator(existing) === target) removed.push(existing);
+                    else remaining.push(existing);
+                }
+                if (removed.length === 0) return;
 
-                    const remaining = current.filter((existing) => normalize_accelerator(existing) !== target);
-                    if (remaining.length === current.length) continue;
+                settings.set_strv(key, remaining);
+                this.record_system_write(schema_id, key, current, remaining);
 
-                    settings.set_strv(key, remaining);
-                    this.record_system_write(schema_id, key, current, remaining);
+                const entries = this.cleared_system_bindings.get(name) ?? [];
+                for (const removed_accel of removed) {
+                    entries.push({ schema_id, key, accelerator: removed_accel, expected: [...remaining] });
+                }
+                this.cleared_system_bindings.set(name, entries);
+                changed = true;
+            };
 
-                    const removed = current.filter((existing) => normalize_accelerator(existing) === target);
-                    const entries = this.cleared_system_bindings.get(name) ?? [];
-                    for (const removed_accel of removed) {
-                        entries.push({ schema_id, key, accelerator: removed_accel, expected: [...remaining] });
+            if (candidates) {
+                for (const { schema_id, settings, key } of candidates) {
+                    handle_key(schema_id, settings, key);
+                }
+                index!.delete(target);
+            } else {
+                for (const schema_id of SYSTEM_KEYBINDING_SCHEMAS) {
+                    const settings = this.get_system_settings(schema_id);
+                    if (!settings) continue;
+
+                    for (const key of this.get_system_strv_keys(schema_id, settings)) {
+                        handle_key(schema_id, settings, key);
                     }
-                    this.cleared_system_bindings.set(name, entries);
-                    this.persist_cleared_bindings();
                 }
             }
         }
+
+        if (changed && persist) {
+            this.persist_cleared_bindings();
+        }
+        return changed;
     }
 
-    private restore_conflicts(name: string) {
+    private restore_conflicts(name: string, persist: boolean = true): boolean {
         const entries = this.cleared_system_bindings.get(name);
-        if (!entries) return;
+        if (!entries) return false;
 
         const settings_to_restore = new Map<string, ClearedBinding[]>();
         for (const entry of entries) {
@@ -203,7 +277,10 @@ export class Keybindings {
         }
 
         this.cleared_system_bindings.delete(name);
-        this.persist_cleared_bindings();
+        if (persist) {
+            this.persist_cleared_bindings();
+        }
+        return true;
     }
 
     constructor(ext: Ext) {
@@ -269,13 +346,20 @@ export class Keybindings {
     }
 
     enable(keybindings: any) {
+        const pending: string[] = [];
         for (const name in keybindings) {
-            if (this.active.has(name)) {
-                continue;
-            }
+            if (!this.active.has(name)) pending.push(name);
+        }
+        if (pending.length === 0) return this;
 
+        const index = pending.length > 1 ? this.build_system_accelerator_index() : undefined;
+        let changed = false;
+
+        for (const name of pending) {
             const accelerators: string[] = this.ext.settings.ext.get_strv(name);
-            this.resolve_conflicts(name, accelerators);
+            if (this.resolve_conflicts(name, accelerators, index, false)) {
+                changed = true;
+            }
 
             wm.addKeybinding(
                 name,
@@ -290,17 +374,20 @@ export class Keybindings {
             const watcher = this.ext.settings.ext.connect(`changed::${name}`, () => {
                 if (!this.active.has(name)) return;
 
-                this.restore_conflicts(name);
-                this.resolve_conflicts(name, this.ext.settings.ext.get_strv(name));
+                const restored = this.restore_conflicts(name, false);
+                const resolved = this.resolve_conflicts(name, this.ext.settings.ext.get_strv(name), undefined, false);
+                if (restored || resolved) this.persist_cleared_bindings();
             });
             this.watchers.set(name, watcher);
             this.active.add(name);
         }
 
+        if (changed) this.persist_cleared_bindings();
         return this;
     }
 
     disable(keybindings: object) {
+        let changed = false;
         for (const name in keybindings) {
             if (!this.active.has(name)) continue;
 
@@ -311,10 +398,11 @@ export class Keybindings {
             }
 
             wm.removeKeybinding(name);
-            this.restore_conflicts(name);
+            if (this.restore_conflicts(name, false)) changed = true;
             this.active.delete(name);
         }
 
+        if (changed) this.persist_cleared_bindings();
         return this;
     }
 }

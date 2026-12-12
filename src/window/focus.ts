@@ -1,5 +1,3 @@
-import * as Geom from '../utils/geom.js';
-
 import type { ShellWindow } from './window.js';
 import type { Ext } from '../extension.js';
 
@@ -14,13 +12,12 @@ export enum FocusPosition {
 export class FocusSelector {
     select(
         ext: Ext,
-        direction: (a: ShellWindow, b: Array<ShellWindow>) => Array<ShellWindow>,
+        direction: (a: ShellWindow, b: Array<ShellWindow>) => ShellWindow | null,
         window: ShellWindow | null,
     ): ShellWindow | null {
         window = window ?? ext.focus_window();
         if (window) {
-            const window_list = ext.active_window_list();
-            return select(direction, window, window_list);
+            return direction(window, ext.active_window_list());
         }
 
         return null;
@@ -43,35 +40,88 @@ export class FocusSelector {
     }
 }
 
-function select(
-    windows: (a: ShellWindow, b: Array<ShellWindow>) => Array<ShellWindow>,
-    focused: ShellWindow,
-    window_list: Array<ShellWindow>,
-): ShellWindow | null {
-    const array = windows(focused, window_list);
-    return array.length > 0 ? array[0] : null;
+function window_down(focused: ShellWindow, windows: Array<ShellWindow>): ShellWindow | null {
+    const fr = focused.meta.get_frame_rect();
+    const fcx = fr.x + fr.width / 2;
+    const fbottom = fr.y + fr.height;
+    let best: ShellWindow | null = null;
+    let best_sq = Infinity;
+
+    for (const win of windows) {
+        if (win.meta.minimized) continue;
+        const r = win.meta.get_frame_rect();
+        if (r.y <= fr.y) continue;
+        const dx = fcx - (r.x + r.width / 2);
+        const dy = fbottom - r.y;
+        const sq = dx * dx + dy * dy;
+        if (sq < best_sq) {
+            best_sq = sq;
+            best = win;
+        }
+    }
+    return best;
 }
 
-function window_down(focused: ShellWindow, windows: Array<ShellWindow>) {
-    return windows
-        .filter((win) => !win.meta.minimized && win.meta.get_frame_rect().y > focused.meta.get_frame_rect().y)
-        .sort((a, b) => Geom.downward_distance(a.meta, focused.meta) - Geom.downward_distance(b.meta, focused.meta));
+function window_left(focused: ShellWindow, windows: Array<ShellWindow>): ShellWindow | null {
+    const fr = focused.meta.get_frame_rect();
+    const fcy = fr.y + fr.height / 2;
+    let best: ShellWindow | null = null;
+    let best_sq = Infinity;
+
+    for (const win of windows) {
+        if (win.meta.minimized) continue;
+        const r = win.meta.get_frame_rect();
+        if (r.x >= fr.x) continue;
+        const dx = fr.x - (r.x + r.width);
+        const dy = fcy - (r.y + r.height / 2);
+        const sq = dx * dx + dy * dy;
+        if (sq < best_sq) {
+            best_sq = sq;
+            best = win;
+        }
+    }
+    return best;
 }
 
-function window_left(focused: ShellWindow, windows: Array<ShellWindow>) {
-    return windows
-        .filter((win) => !win.meta.minimized && win.meta.get_frame_rect().x < focused.meta.get_frame_rect().x)
-        .sort((a, b) => Geom.leftward_distance(a.meta, focused.meta) - Geom.leftward_distance(b.meta, focused.meta));
+function window_right(focused: ShellWindow, windows: Array<ShellWindow>): ShellWindow | null {
+    const fr = focused.meta.get_frame_rect();
+    const fright = fr.x + fr.width;
+    const fcy = fr.y + fr.height / 2;
+    let best: ShellWindow | null = null;
+    let best_sq = Infinity;
+
+    for (const win of windows) {
+        if (win.meta.minimized) continue;
+        const r = win.meta.get_frame_rect();
+        if (r.x <= fr.x) continue;
+        const dx = fright - r.x;
+        const dy = fcy - (r.y + r.height / 2);
+        const sq = dx * dx + dy * dy;
+        if (sq < best_sq) {
+            best_sq = sq;
+            best = win;
+        }
+    }
+    return best;
 }
 
-function window_right(focused: ShellWindow, windows: Array<ShellWindow>) {
-    return windows
-        .filter((win) => !win.meta.minimized && win.meta.get_frame_rect().x > focused.meta.get_frame_rect().x)
-        .sort((a, b) => Geom.rightward_distance(a.meta, focused.meta) - Geom.rightward_distance(b.meta, focused.meta));
-}
+function window_up(focused: ShellWindow, windows: Array<ShellWindow>): ShellWindow | null {
+    const fr = focused.meta.get_frame_rect();
+    const fcx = fr.x + fr.width / 2;
+    let best: ShellWindow | null = null;
+    let best_sq = Infinity;
 
-function window_up(focused: ShellWindow, windows: Array<ShellWindow>) {
-    return windows
-        .filter((win) => !win.meta.minimized && win.meta.get_frame_rect().y < focused.meta.get_frame_rect().y)
-        .sort((a, b) => Geom.upward_distance(a.meta, focused.meta) - Geom.upward_distance(b.meta, focused.meta));
+    for (const win of windows) {
+        if (win.meta.minimized) continue;
+        const r = win.meta.get_frame_rect();
+        if (r.y >= fr.y) continue;
+        const dx = fcx - (r.x + r.width / 2);
+        const dy = fr.y - (r.y + r.height);
+        const sq = dx * dx + dy * dy;
+        if (sq < best_sq) {
+            best_sq = sq;
+            best = win;
+        }
+    }
+    return best;
 }

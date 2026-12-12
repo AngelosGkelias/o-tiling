@@ -102,6 +102,7 @@ import { get_current_path } from './utils/paths.js';
 const STYLESHEET_PATH = stylesheet_path('stylesheet');
 const STYLESHEET = Gio.File.new_for_path(STYLESHEET_PATH);
 const GNOME_VERSION = PACKAGE_VERSION;
+const GNOME_VERSION_MAJOR = parseInt(GNOME_VERSION, 10);
 
 interface Display {
     area: Rectangle;
@@ -264,6 +265,11 @@ export class Ext extends Ecs.System<ExtEvent> {
     private _osk_paused_entity: Entity | null = null;
     /** True while a bulk re-tile rebuild is in progress; suppresses move animation. */
     _batch_moving: boolean = false;
+    private _id_to_entity: Map<number, Entity> = new Map();
+    private _last_overlay_style: string | null = null;
+    private _last_drag_hint: [number, number, number, number, string] | null = null;
+    private _display_migrator: Executor.OnceExecutor<any, any> | null = null;
+    private _workarea_retry_count: number = 0;
     executor: Executor.GLibExecutor<ExtEvent>;
 
     constructor() {
@@ -290,8 +296,7 @@ export class Ext extends Ecs.System<ExtEvent> {
         this._original_focus_change_on_pointer_rest = null;
         if (utils.is_wayland() && this.settings.mutter) {
             try {
-                const keys = this.settings.mutter.list_keys();
-                if (keys.includes('focus-change-on-pointer-rest')) {
+                if (this.settings.mutter.settings_schema?.has_key('focus-change-on-pointer-rest')) {
                     const original = this.settings.focus_change_on_pointer_rest();
                     if (original) {
                         this._original_focus_change_on_pointer_rest = true;
@@ -323,6 +328,7 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.displays[0] = display.get_primary_monitor();
 
         this.load_settings();
+        this.update_overlay_style();
         load_theme();
 
         this.conf.reload().then(() => {
@@ -527,8 +533,16 @@ export class Ext extends Ecs.System<ExtEvent> {
         };
     }
 
+    override delete_entity(entity: Entity) {
+        const id = this.ids.get(entity);
+        if (id !== null) this._id_to_entity.delete(id);
+        super.delete_entity(entity);
+    }
+
     /** Disconnects all signals for an entity and destroys its ShellWindow; shared by destroy() and ext_soft_disable(). */
     private teardown_window(entity: Entity) {
+        const id = this.ids.get(entity);
+        if (id !== null) this._id_to_entity.delete(id);
         const win = this.windows.get(entity);
         if (!win) return;
 
@@ -563,6 +577,9 @@ export class Ext extends Ecs.System<ExtEvent> {
         this._destroyed = true;
         this.unset_grab_op();
         this.executor.stop();
+        this._display_migrator?.stop();
+        this._display_migrator = null;
+        this._workarea_retry_count = 0;
         this.stop_skipping_startup_overview();
         this.restore_edge_tiling();
 
@@ -655,6 +672,10 @@ export class Ext extends Ecs.System<ExtEvent> {
             utils.source_remove(src);
         }
         this.size_requests.clear();
+        this._id_to_entity.clear();
+
+        this.settings.destroy();
+        unload_theme();
 
     }
 
@@ -700,7 +721,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
                     this.window_animation_handler.applyMove(actor as any, x, y, width, height, () => {
                         // On X11 with Mutter 48, move_resize_frame alone can resize without moving (GNOME Terminal, #126).
-                        if (parseInt(GNOME_VERSION, 10) === 48 && !utils.is_wayland()) {
+                        if (GNOME_VERSION_MAJOR === 48 && !utils.is_wayland()) {
                             window.meta.move_frame(true, x, y);
                         }
                         window.meta.move_resize_frame(true, x, y, width, height);
@@ -1478,11 +1499,13 @@ export class Ext extends Ecs.System<ExtEvent> {
             this.auto_tiler.forest.stacks.get(win.stack)?.activate(win.entity);
         }
 
-        this.unmaximize_workspace(win);
+        const tilable = this.auto_tiler ? win.is_tilable(this) : false;
+
+        this.unmaximize_workspace(win, tilable);
 
         this.show_border_on_focused();
 
-        if (this.auto_tiler && win.is_tilable(this) && this.prev_focused[0] !== null) {
+        if (this.auto_tiler && tilable && this.prev_focused[0] !== null) {
             const prev = this.windows.get(this.prev_focused[0]);
             const is_attached = this.auto_tiler.attached.contains(this.prev_focused[0]);
 
@@ -1550,6 +1573,43 @@ export class Ext extends Ecs.System<ExtEvent> {
         });
     }
 
+    update_overlay_style() {
+        if (!this.overlay) return;
+
+        const color_value = this.settings.hint_color_rgba();
+        const overlay_color_val = this.settings.active_hint_overlay_color_rgba();
+        const overlay_base = overlay_color_val === 'auto' ? color_value : overlay_color_val;
+        const final_color = overlay_color_val === 'auto'
+            ? (utils.is_dark(color_value) ? 'rgba(53, 132, 228, 0.3)' : utils.set_alpha(color_value, 0.3))
+            : utils.set_alpha(overlay_base, 0.3);
+        const radius_value = this.settings.active_hint_border_radius();
+        const style = `background: ${final_color}; border-radius: ${radius_value}px;`;
+
+        if (style !== this._last_overlay_style) {
+            this._last_overlay_style = style;
+            this.overlay.set_style(style);
+        }
+    }
+
+    private refresh_active_hint_styles() {
+        this.update_overlay_style();
+        if (this.settings.active_hint_overlay_all_windows()) {
+            for (const win of this.windows.values()) {
+                if (win.border?.visible) {
+                    win.update_border_style();
+                    win.update_border_layout();
+                }
+            }
+        } else if (this._bordered_entity !== null) {
+            const win = this.windows.get(this._bordered_entity);
+            if (win?.border?.visible) {
+                win.update_border_style();
+                win.update_border_layout();
+            }
+        }
+        this.show_border_on_focused();
+    }
+
     show_border_on_focused() {
         if (!this.settings.active_hint()) {
             this.hide_all_borders();
@@ -1580,7 +1640,10 @@ export class Ext extends Ecs.System<ExtEvent> {
             }
             if (focus && Window.clutter_focus_is_shell_panel() && this._bordered_entity !== null) return;
 
-            this.hide_all_borders();
+            if (this._bordered_entity !== null) {
+                this.windows.get(this._bordered_entity)?.hide_border();
+                this._bordered_entity = null;
+            }
             if (focus && focus.same_workspace()) {
                 focus.show_border();
                 this._bordered_entity = focus.entity;
@@ -1649,12 +1712,12 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     /** Unmaximize any maximized windows on the same workspace. */
-    unmaximize_workspace(win: Window.ShellWindow) {
+    unmaximize_workspace(win: Window.ShellWindow, tilable?: boolean) {
         if (this.auto_tiler) {
             let mon;
             let work;
 
-            if (!win.is_tilable(this)) {
+            if (!(tilable ?? win.is_tilable(this))) {
                 return;
             }
 
@@ -2162,9 +2225,8 @@ export class Ext extends Ecs.System<ExtEvent> {
                 const workspace = this.active_workspace();
 
                 this._timeouts['drag_signal'] = GLib.timeout_add(GLib.PRIORITY_LOW, 200, () => {
-                    this.hide_drag_hint();
-
                     if (!win || !this.auto_tiler || !this.grab_op || this.grab_op.entity !== entity) {
+                        this.hide_drag_hint();
                         this._timeouts['drag_signal'] = null;
                         return false;
                     }
@@ -2180,10 +2242,13 @@ export class Ext extends Ecs.System<ExtEvent> {
                     }
 
                     const fork = this.auto_tiler.get_parent_fork(entity);
-                    if (!fork) return true;
+                    if (!fork) {
+                        this.hide_drag_hint();
+                        return true;
+                    }
 
                     const tree_ws = this.should_ignore_workspace(monitor) ? 0 : workspace;
-                    const windowless = this.auto_tiler.largest_on_workspace(this, monitor, tree_ws) === null;
+                    const windowless = !this.auto_tiler.has_windows_on_workspace(this, monitor, tree_ws);
 
                     if (attach_to === null) {
                         if (fork.left.inner.kind === 2 && fork.right?.inner.kind === 2) {
@@ -2213,6 +2278,7 @@ export class Ext extends Ecs.System<ExtEvent> {
                                 ? [fork.area, false]
                                 : [attach_to.meta.get_frame_rect(), false];
                     } else {
+                        this.hide_drag_hint();
                         return true;
                     }
 
@@ -2272,6 +2338,8 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     on_gtk_theme_change() {
         load_theme();
+        this.refresh_active_hint_styles();
+        this.workspace_switcher_style_handler?.updateAccentColor(this.settings.hint_color_rgba());
     }
 
     /** Handle window maximization notifications */
@@ -2728,6 +2796,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     restack() {
+        if (!this.auto_tiler || this.auto_tiler.forest.stacks.size === 0) return;
+
         // NOTE: Workaround for GNOME Shell showing our hidden windows on a workspace switch
         if (this._timeouts['restack_source'] != null) {
             utils.source_remove(this._timeouts['restack_source']);
@@ -2774,19 +2844,33 @@ export class Ext extends Ecs.System<ExtEvent> {
 
     /** Shows a tile-preview overlay with a text hint for window drop feedback. */
     show_drag_hint(rect: { x: number; y: number; width: number; height: number }, text: string) {
+        const prev = this._last_drag_hint;
+        if (
+            this.overlay.visible &&
+            prev &&
+            prev[0] === rect.x &&
+            prev[1] === rect.y &&
+            prev[2] === rect.width &&
+            prev[3] === rect.height &&
+            prev[4] === text
+        ) {
+            return;
+        }
+        this._last_drag_hint = [rect.x, rect.y, rect.width, rect.height, text];
         this.overlay.x = rect.x;
         this.overlay.y = rect.y;
         this.overlay.width = rect.width;
         this.overlay.height = rect.height;
-        this.overlay.visible = true;
-
-        this.overlay_label.set_text(text);
+        if (!this.overlay.visible) this.overlay.visible = true;
+        if (this.overlay_label.get_text() !== text) this.overlay_label.set_text(text);
     }
 
     /** Hides the drag-preview overlay and clears its text hint. */
     hide_drag_hint() {
+        if (!this.overlay.visible && this._last_drag_hint === null) return;
+        this._last_drag_hint = null;
         this.overlay.visible = false;
-        this.overlay_label.set_text("");
+        if (this.overlay_label.get_text() !== '') this.overlay_label.set_text('');
     }
 
     /** Begin listening for signals from windows, and add any pre-existing windows. */
@@ -2838,7 +2922,10 @@ export class Ext extends Ecs.System<ExtEvent> {
                 case 'active-hint-border-radius':
                 case 'active-hint-border-width':
                 case 'active-hint-overlay-all-windows':
-                    this.show_border_on_focused();
+                    if (key === 'active-hint-overlay-all-windows' && !this.settings.active_hint_overlay_all_windows()) {
+                        this.hide_all_borders();
+                    }
+                    this.refresh_active_hint_styles();
                     break;
                 case 'gap-inner':
                     this.on_gap_inner();
@@ -3186,6 +3273,9 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.stop_skipping_startup_overview();
         this.restore_edge_tiling();
         this.executor.stop();
+        this._display_migrator?.stop();
+        this._display_migrator = null;
+        this._workarea_retry_count = 0;
         this._batch_moving = false;
 
         // 1. Stop auto-tiling
@@ -3594,14 +3684,28 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         const stack_order = new Map<number, number>();
         if (saved) {
+            const floating_set = new Set(saved.floating);
+            const force_tiled_set = new Set(saved.forceTiled);
+            const ws_active_by_seq = new Map<number, number[]>();
+            for (const [ws, seq] of saved.workspaceActive) {
+                let list = ws_active_by_seq.get(seq);
+                if (!list) {
+                    list = [];
+                    ws_active_by_seq.set(seq, list);
+                }
+                list.push(ws);
+            }
             for (const win of this.windows.values()) {
                 const id = win.meta.get_stable_sequence();
-                if (saved.floating.includes(id)) this.add_tag(win.entity, Tags.Floating);
-                if (saved.forceTiled.includes(id)) this.add_tag(win.entity, Tags.ForceTile);
+                if (floating_set.has(id)) this.add_tag(win.entity, Tags.Floating);
+                if (force_tiled_set.has(id)) this.add_tag(win.entity, Tags.ForceTile);
                 win.prev_rect = saved.prevRects.get(id) ?? null;
-                for (const [ws, seq] of saved.workspaceActive) {
-                    // Focus events since the unlock are newer than the saved entry
-                    if (seq === id && !this.workspace_active.has(ws)) this.workspace_active.set(ws, win.entity);
+                const wss = ws_active_by_seq.get(id);
+                if (wss) {
+                    for (const ws of wss) {
+                        // Focus events since the unlock are newer than the saved entry
+                        if (!this.workspace_active.has(ws)) this.workspace_active.set(ws, win.entity);
+                    }
                 }
             }
             for (const id of saved.stacks.flatMap(s => s.ids)) stack_order.set(id, stack_order.size);
@@ -3645,15 +3749,20 @@ export class Ext extends Ecs.System<ExtEvent> {
             reconstruct.reconstruct_workspace(tiler, this, monitor, workspace, group);
         }
 
-        const by_id = (id: number) => [...this.windows.values()].find(w => w.meta.get_stable_sequence() === id);
+        const by_id = new Map<number, Window.ShellWindow>();
+        if (saved) {
+            for (const w of this.windows.values()) {
+                by_id.set(w.meta.get_stable_sequence(), w);
+            }
+        }
         for (const { active } of saved?.stacks ?? []) {
-            const win = by_id(active);
+            const win = by_id.get(active);
             if (win?.stack != null) tiler.forest.stacks.get(win.stack)?.activate(win.entity);
         }
 
         for (const { id, anchor, side } of saved?.wasAttachedTo ?? []) {
-            const win = by_id(id);
-            const sibling = by_id(anchor);
+            const win = by_id.get(id);
+            const sibling = by_id.get(anchor);
             const fork = sibling && tiler.attached.get(sibling.entity);
             const attachment = side ?? sibling?.stack;
             if (win && fork && attachment != null) win.was_attached_to = [fork, attachment];
@@ -3741,9 +3850,10 @@ export class Ext extends Ecs.System<ExtEvent> {
             return true;
         }
 
-        if (!displays_ready() || !primary_display_ready(this)) {
+        if (!displays_ready() || (!primary_display_ready(this) && this._workarea_retry_count < 6)) {
             if (this._timeouts['displays_updating'] != null) return;
             if (this._timeouts['workareas_update'] != null) utils.source_remove(this._timeouts['workareas_update']);
+            this._workarea_retry_count += 1;
 
             const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                 this.register_fn(() => {
@@ -3760,6 +3870,7 @@ export class Ext extends Ecs.System<ExtEvent> {
 
             return;
         }
+        this._workarea_retry_count = 0;
 
         // Update every tree on each display with the new dimensions
         const update_tiling = () => {
@@ -3787,7 +3898,10 @@ export class Ext extends Ecs.System<ExtEvent> {
         const apply_migrations = (assigned_monitors: Set<number>) => {
             if (!migrations) return;
 
-            new exec.OnceExecutor<Migration, Migration[]>(migrations).start(
+            this._display_migrator?.stop();
+            const migrator = new exec.OnceExecutor<Migration, Migration[]>(migrations);
+            this._display_migrator = migrator;
+            migrator.start(
                 500,
                 ([fork, new_monitor, workspace, find_workspace]) => {
                     let new_workspace;
@@ -3808,7 +3922,10 @@ export class Ext extends Ecs.System<ExtEvent> {
 
                     return true;
                 },
-                () => update_tiling(),
+                () => {
+                    if (this._display_migrator === migrator) this._display_migrator = null;
+                    update_tiling();
+                },
             );
         };
 
@@ -3948,11 +4065,19 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
     }
 
+    /** Pure O(1) lookup of an already-registered window entity without side effects. */
+    find_window_entity(meta: Meta.Window | null): Entity | null {
+        if (!meta || this._destroyed || this._ext_soft_disabled) return null;
+        try {
+            return this._id_to_entity.get(meta.get_stable_sequence()) ?? null;
+        } catch {
+            return null;
+        }
+    }
+
     /// Fetches the window entity which is associated with the metacity window metadata.
     window_entity(meta: Meta.Window | null): Entity | null {
         if (!meta || this._destroyed || this._ext_soft_disabled) return null;
-
-        if (Lib.is_desktop_window(meta)) return null;
 
         let id: number;
 
@@ -3962,11 +4087,13 @@ export class Ext extends Ecs.System<ExtEvent> {
             return null;
         }
 
-        // Locate the window entity with the matching ID
-        let entity = this.ids.find((comp) => comp == id).next().value;
+        // O(1) fast path for already-registered windows (also avoids is_desktop_window FFI check).
+        let entity = this._id_to_entity.get(id) ?? null;
 
         // If not found, create a new entity with a ShellWindow component.
         if (!entity) {
+            if (Lib.is_desktop_window(meta)) return null;
+
             const actor = meta.get_compositor_private();
             if (!actor) return null;
 
@@ -3989,6 +4116,7 @@ export class Ext extends Ecs.System<ExtEvent> {
             entity = this.create_entity();
 
             this.ids.insert(entity, id);
+            this._id_to_entity.set(id, entity);
             this.names.insert(entity, name);
 
             const win = new Window.ShellWindow(entity, meta, window_app, this);
@@ -4147,11 +4275,6 @@ export default class OTilingExtension extends Extension {
             }
         }
 
-        // Activate workspace-switcher style if enabled and on GNOME 50+
-        if (isGnome50() && ext.settings.workspace_switcher_style()) {
-            ext.toggle_workspace_switcher_style(true);
-        }
-
         // OSK visibility must live here, not inside Ext, so signals_remove() cannot disconnect this listener.
         setup_osk_signal();
 
@@ -4286,6 +4409,18 @@ function load_theme(): string | any {
     } catch (e) {
         log.error('failed to load stylesheet: ' + e);
         return null;
+    }
+}
+
+function unload_theme(): void {
+    try {
+        const theme_context = St.ThemeContext.get_for_stage((global as any).stage as any);
+        const existing_theme: null | any = theme_context?.get_theme();
+        if (existing_theme) {
+            existing_theme.unload_stylesheet(STYLESHEET);
+        }
+    } catch (e) {
+        log.debug('failed to unload stylesheet: ' + e);
     }
 }
 
